@@ -414,3 +414,40 @@ def test_a_collection_read_is_admitted_with_its_pages_plus_two():
     assert read_requests(950) == 1 + 10 + 2  # the collection page, 10 list pages of 100 and a login's two
     assert read_requests(100) == 1 + 1 + 2 and read_requests(101) == 1 + 2 + 2
     assert read_requests(None) == read_requests(0) == READ_UNKNOWN == 20
+
+
+# ---------------------------------------------------------------- platform names (TA change, 2026-11-28)
+# TA's collection list used to title its platform icons with the icon slug ("xbox-series-x-s"); from the
+# 2026-11-28 read on it titles them with the platform's name ("Xbox Series X|S"). Every consumer keys on the
+# slug, so with the names the Deku step skipped all owned games ("skipped platform 961") and the library step
+# found no TA entry fitting any licence.
+
+def _renamed(fragment: str) -> str:
+    names = {"xbox-series-x-s": "Xbox Series X|S", "xbox-one": "Xbox One", "xbox-360": "Xbox 360", "windows": "Windows"}
+    return re.sub(r'(<img src="/images/platforms/[^"]+" alt=")([^"]+)(" title=")([^"]+)(")',
+                  lambda m: m.group(1) + names[m.group(2)] + m.group(3) + names[m.group(4)] + m.group(5), fragment)
+
+
+def test_parse_list_reads_platform_names_as_the_icon_slugs():
+    renamed = _renamed(LIST)
+    assert "Xbox Series X|S" in renamed and 'title="xbox-series-x-s"' not in renamed
+    assert [r.platform for r in parse_list(renamed)[0]] == [r.platform for r in parse_list(LIST)[0]]
+
+
+@pytest.mark.parametrize("name,slug", [
+    ("Xbox Series X|S", "xbox-series-x-s"), ("Xbox One", "xbox-one"), ("Xbox 360", "xbox-360"), ("Xbox", "xbox"),
+    ("Windows", "windows"), ("Games For Windows Live", "games-for-windows-live"), ("Android", "android"),
+    ("xbox-series-x-s", "xbox-series-x-s"), ("Xbox One, Windows", "xbox-one, windows"), ("", ""),
+])
+def test_platform_slug(name, slug):
+    assert ta_coll.platform_slug(name) == slug
+
+
+def test_rows_stored_with_platform_names_load_with_the_slugs():
+    # state.ta_collection and the library pass hold rows read since TA's change: they load as slugs, so the next
+    # run works without waiting for the next day's collection read
+    stored = {"ta_id": 7061, "title": "LEGO The Incredibles", "platform": "Xbox One", "ownership": "Owned",
+              "media": "Digital", "released": "2018-06-15"}
+    row = OwnedRow(**stored)
+    assert row.platform == "xbox-one"
+    assert row == OwnedRow(7061, "LEGO The Incredibles", "xbox-one", "Owned", "Digital", "2018-06-15")
