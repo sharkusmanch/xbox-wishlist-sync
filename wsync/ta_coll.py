@@ -47,14 +47,27 @@ _HARMLESS = re.compile(r"^(GameView|MultiEditMode|ddlDLCInclusionSetting|chkCol\
                        r"txt\w*ID|txtUseAchievementsForProgress)$")
 
 
+def platform_slug(text: str) -> str:
+    """TA's platform icon slug for the list's platform text, each comma-separated icon on its own.
+
+    The icons were titled with their slug ("xbox-series-x-s") until TA titled them with the platform's name
+    ("Xbox Series X|S", first seen in the 2026-11-28 read); the name's slug is the icon's ("Xbox 360" ->
+    "xbox-360", "Games For Windows Live" -> "games-for-windows-live"), and a slug stays as it is."""
+    return ", ".join(re.sub(r"[^a-z0-9]+", "-", p.strip().lower()).strip("-") for p in (text or "").split(","))
+
+
 @dataclass(frozen=True)
 class OwnedRow:
     ta_id: int
     title: str
-    platform: str  # TA's platform icon slug: xbox-series-x-s, xbox-one, xbox-360, windows, ...
+    platform: str  # TA's platform icon slug: xbox-series-x-s, xbox-one, xbox-360, windows, ... (`platform_slug`)
     ownership: str  # Owned, Xbox Game Pass (deprecated), EA Play, No longer have, ...
     media: str  # Disc, Digital, Disc & Digital, Disc-to-Digital, or blank
     released: str | None = None  # ISO date from TA's Released column; None when blank or not shown
+
+    def __post_init__(self):
+        # Here, not in `parse_list` alone: rows stored since TA's change hold the names, and load through here too.
+        object.__setattr__(self, "platform", platform_slug(self.platform))
 
 
 class _FilterParser(HTMLParser):
