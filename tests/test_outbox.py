@@ -10,7 +10,7 @@ import wsync.library
 from test_collection_step import GAMES, only_collection, row
 from test_library_step import DAY, library_only, lines, pid, tasks
 from test_run import NOW
-from wsync import outbox
+from wsync import outbox, xbox
 from wsync.state import State, load_state, save_state
 from wsync.ta import IncompleteRead
 
@@ -109,6 +109,44 @@ def test_library_step_records_the_microsoft_read_per_product(tmp_path):
     assert c["chains"] == [{"name": "licences", "exhausted": True}, {"name": "orders", "exhausted": True}]
     assert c["inputs"] == c["accounted"] == 4  # two licences, two order lines
     assert set(c) == {"proof", "chains", "inputs", "accounted"}
+
+
+def _empty_token_tail(h):
+    """Collections answers the licences with a token, then empty pages that keep carrying one."""
+    real, pages = h.xbox.request, []
+
+    def request(method, url, **kw):
+        if url == xbox.COLLECTIONS_URL:
+            pages.append(1)
+            if len(pages) > 1:
+                h.xbox.calls.append((method, url))
+                return 200, {"items": [], "continuationToken": f"E{len(pages)}"}
+            status, body = real(method, url, **kw)
+            return status, dict(body, continuationToken="N1")
+        return real(method, url, **kw)
+
+    h.xbox.request = request
+    return pages
+
+
+def test_licences_ending_on_empty_pages_with_a_token_are_recorded_unexhausted(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    base = library_only(tmp_path / "base")
+    base.xbox.own(pid(1), "Example Twin")
+    assert base.run() == 0
+    h = library_only(tmp_path / "tail")
+    h.xbox.own(pid(1), "Example Twin")
+    pages = _empty_token_tail(h)
+    caplog.clear()
+    assert h.run() == 0
+    assert len(pages) == 1 + xbox.EMPTY_PAGES
+    slot = outbox.slot(load_state(h.cfg.state), outbox.MICROSOFT)
+    assert slot["completeness"]["chains"] == [{"name": "licences", "exhausted": False},
+                                              {"name": "orders", "exhausted": True}]
+    assert [e["key"] for e in slot["entries"]] == [pid(1)]
+    assert load_state(h.cfg.state).library == load_state(base.cfg.state).library  # nothing else changes
+    notes = [(r.levelno, r.getMessage()) for r in caplog.records if "empty page" in r.getMessage()]
+    assert notes == [(logging.INFO, "library: the licence list ended on an empty page that still carried a token")]
 
 
 def test_library_step_records_a_failed_microsoft_read(tmp_path):

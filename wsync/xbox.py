@@ -250,6 +250,7 @@ ORDERS_URL = "https://purchase.mp.microsoft.com/v7.0/users/me/orders"
 CATALOG_URL = "https://displaycatalog.mp.microsoft.com/v7.0/products"
 PLATFORM_NAMES = {"Windows.Desktop": "PC", "Windows.Universal": "PC", "Windows.Xbox": "Xbox"}
 MAX_PAGES = 1000
+EMPTY_PAGES = 3  # consecutive empty Collections pages that still carry a token: the read ends, not exhausted
 CATALOG_BATCH = 20
 
 
@@ -264,22 +265,42 @@ def _page_items(status: int, body: dict, what: str) -> list:
     return items
 
 
-def fetch_collections(http: Http, s: Session, market: str = "US") -> list[dict]:
-    """Every licence on the account (all validity types). The read ends only on a page with no continuation
-    token (an empty page that still carries one is followed). Any failed page raises: nothing partial."""
+@dataclass(frozen=True)
+class CollectionsRead:
+    """The licences read, and whether the read ended on a page without a continuation token (`exhausted`) rather
+    than after `EMPTY_PAGES` consecutive empty pages that still carried one."""
+    items: list[dict]
+    exhausted: bool
+
+
+def read_collections(http: Http, s: Session, market: str = "US") -> CollectionsRead:
+    """Every licence on the account (all validity types). A page with no continuation token ends the read
+    (exhausted). An empty page that still carries one is followed, but `EMPTY_PAGES` of them in a row end the read
+    with what was read, not exhausted: never worse for the job than the original rule, which ended on the first
+    empty page. Any failed page, and more than `MAX_PAGES` pages, raises: nothing partial."""
     body = {"maxPageSize": 100, "excludeDuplicates": True, "market": market, "validityType": "All",
             "beneficiaries": [{"identityType": "xuid", "identityValue": s.xuid,
                                "localTicketReference": "xbox-library"}]}
     items: list[dict] = []
     token = None
+    empty = 0
     for _ in range(MAX_PAGES):
         page = dict(body, continuationToken=token) if token else dict(body)
         status, j = http.request("POST", COLLECTIONS_URL, json_body=page, headers=s.headers("store"))
-        items += _page_items(status, j, "Collections query")
+        got = _page_items(status, j, "Collections query")
+        items += got
         token = j.get("continuationToken")
         if not token:
-            return items
+            return CollectionsRead(items, exhausted=True)
+        empty = 0 if got else empty + 1
+        if empty >= EMPTY_PAGES:
+            return CollectionsRead(items, exhausted=False)
     raise XboxError("Collections query failed: too many pages")
+
+
+def fetch_collections(http: Http, s: Session, market: str = "US") -> list[dict]:
+    """Every licence on the account, as `read_collections` reads them."""
+    return read_collections(http, s, market).items
 
 
 def fetch_orders(http: Http, s: Session) -> list[dict]:

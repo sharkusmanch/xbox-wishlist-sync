@@ -54,7 +54,7 @@ from .owned import (BARE_PLATFORM, PLATFORM_SUFFIX, PLATFORM_TAG, TIER_PLAIN, Ow
 from .ta import (ONE, SERIES, AlreadyListed, AuthError, BudgetSpent, ChangedOnTA, PageUnavailable, TAGame, TAPaused,
                  Unreachable)
 from .ta_coll import OwnedRow, read_requests
-from .xbox import SignInNeeded, TokenStore, XboxError, catalog_lookup, fetch_collections, fetch_orders, open_session
+from .xbox import SignInNeeded, TokenStore, XboxError, catalog_lookup, fetch_orders, open_session, read_collections
 
 OWNED, GWG, DIGITAL = "Owned", "Games with Gold", "Digital"
 OWNED_TA = frozenset({OWNED, GWG})
@@ -721,7 +721,10 @@ def _owned(run, http, state, lib: dict, today: str, now: datetime) -> list[Owned
         run.scrub.add(s.xuid, s.gamertag)
         lib.pop("signin_failed", None)
         library_report.signin_ok(run, lib)  # the sign-in works: its task closes now, not after the reads
-        items = fetch_collections(http, s)
+        licences = read_collections(http, s)
+        items = licences.items
+        if not licences.exhausted:
+            run.say("library: the licence list ended on an empty page that still carried a token")
         orders = fetch_orders(http, s)
         catalog = catalog_lookup(http, _product_ids(items, orders))
     except SignInNeeded:
@@ -737,16 +740,19 @@ def _owned(run, http, state, lib: dict, today: str, now: datetime) -> list[Owned
         outbox.read_failed(state, outbox.MICROSOFT, now.isoformat(), "microsoft-read", "MalformedData")
         raise _ReadFailed(f"library step: Microsoft licences and orders could not be read ({type(e).__name__}), "
                           "nothing planned or written; retried after 6 h") from None
-    _record_entries(run, state, now, items, orders, catalog)
+    _record_entries(run, state, now, items, orders, catalog, licences.exhausted)
     run.say(f"library: Microsoft: {len(items)} licences, {len(orders)} orders, {len(catalog)} catalog products; "
             f"{len(games)} games owned")
     _keep_owned(lib, today, games)
     return games
 
 
-def _record_entries(run, state, now: datetime, items: list, orders: list, catalog: dict) -> None:
-    """Record the Microsoft read in the outbox: its per-product entries and their accounting. Never changes the
-    step: a failure to build them is recorded as a failed read and a warning naming only its exception type."""
+def _record_entries(run, state, now: datetime, items: list, orders: list, catalog: dict,
+                    licences_exhausted: bool) -> None:
+    """Record the Microsoft read in the outbox: its per-product entries and their accounting, with whether the
+    licence read ended on a page without a continuation token (the orders' always does: `fetch_orders` returns
+    only then). Never changes the step: a failure to build them is recorded as a failed read and a warning naming
+    only its exception type."""
     try:
         entries, accounting = product_entries(items, orders, catalog)
     except Exception as e:  # noqa: BLE001 - the outbox never fails the step
@@ -756,7 +762,7 @@ def _record_entries(run, state, now: datetime, items: list, orders: list, catalo
         return
     outbox.read_ok(state, outbox.MICROSOFT, now.isoformat(), entries=entries, completeness={
         "proof": "pagination",
-        "chains": [{"name": "licences", "exhausted": True}, {"name": "orders", "exhausted": True}],
+        "chains": [{"name": "licences", "exhausted": licences_exhausted}, {"name": "orders", "exhausted": True}],
         "inputs": accounting["inputs"], "accounted": accounting["accounted"]})
 
 

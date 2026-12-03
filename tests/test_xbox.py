@@ -259,13 +259,48 @@ def test_an_empty_page_with_a_token_is_not_the_end():
                  (200, {"items": [{"productId": "P2"}]}))
     assert [i["productId"] for i in xbox.fetch_collections(http, SESSION)] == ["P1", "P2"]
     assert len(http.calls) == 3
+    http = Pages((200, {"items": [{"productId": "P1"}], "continuationToken": "N2"}),
+                 (200, {"items": [], "continuationToken": "N3"}),
+                 (200, {"items": [{"productId": "P2"}]}))
+    assert xbox.read_collections(http, SESSION) == xbox.CollectionsRead(
+        items=[{"productId": "P1"}, {"productId": "P2"}], exhausted=True)
 
 
-def test_empty_pages_that_never_end_are_a_failed_read(monkeypatch):
+def test_consecutive_empty_pages_with_tokens_end_the_read_unexhausted():
+    assert xbox.EMPTY_PAGES == 3
+    http = Pages((200, {"items": [{"productId": "P1"}], "continuationToken": "N1"}),
+                 *[(200, {"items": [], "continuationToken": f"E{i}"}) for i in range(3)],
+                 (200, {"items": [{"productId": "NEVER"}]}))
+    read = xbox.read_collections(http, SESSION)
+    assert read == xbox.CollectionsRead(items=[{"productId": "P1"}], exhausted=False)
+    assert len(http.calls) == 4  # the first page, then exactly three empty ones
+    http = Pages((200, {"items": [{"productId": "P1"}], "continuationToken": "N1"}),
+                 *[(200, {"items": [], "continuationToken": f"E{i}"}) for i in range(3)])
+    assert xbox.fetch_collections(http, SESSION) == [{"productId": "P1"}]
+
+
+def test_a_page_with_items_resets_the_empty_page_count():
+    http = Pages((200, {"items": [], "continuationToken": "E1"}),
+                 (200, {"items": [], "continuationToken": "E2"}),
+                 (200, {"items": [{"productId": "P1"}], "continuationToken": "N1"}),
+                 *[(200, {"items": [], "continuationToken": f"F{i}"}) for i in range(3)])
+    assert xbox.read_collections(http, SESSION) == xbox.CollectionsRead(items=[{"productId": "P1"}], exhausted=False)
+    assert len(http.calls) == 6
+
+
+def test_a_page_without_a_token_after_two_empty_ones_is_the_end():
+    http = Pages((200, {"items": [{"productId": "P1"}], "continuationToken": "N1"}),
+                 (200, {"items": [], "continuationToken": "E1"}),
+                 (200, {"items": [], "continuationToken": "E2"}),
+                 (200, {"items": []}))
+    assert xbox.read_collections(http, SESSION) == xbox.CollectionsRead(items=[{"productId": "P1"}], exhausted=True)
+
+
+def test_pages_that_never_end_are_a_failed_read(monkeypatch):
     monkeypatch.setattr(xbox, "MAX_PAGES", 5)
-    http = Pages(*[(200, {"items": [], "continuationToken": f"N{i}"}) for i in range(5)])
+    http = Pages(*[(200, {"items": [{"productId": f"P{i}"}], "continuationToken": f"N{i}"}) for i in range(5)])
     with pytest.raises(XboxError, match="too many pages"):
-        xbox.fetch_collections(http, SESSION)
+        xbox.read_collections(http, SESSION)
 
 
 class _Answer:
