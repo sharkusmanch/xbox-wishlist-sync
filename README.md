@@ -84,7 +84,11 @@ time as both its generation and its attempt time), and reports a failed read onc
 (`POST /v1/sources/{id}/attempts`). What is pending waits in the state file's `outbox` and is
 offered again at the next run until the service accepts it. Nothing it does is a failure of the
 run: a refused or unreachable service is a warning, so the exit code and failure pings are as
-without it. It is off until both `GAME_LIBRARY_URL` and `GAME_LIBRARY_TOKEN` are set.
+without it. It is off until both `GAME_LIBRARY_URL` and `GAME_LIBRARY_TOKEN` are set. It is
+independent of the dry-run switches (`DRY_RUN`, `--dry-run`, `LIBRARY_DRY_RUN`,
+`COLLECTION_DRY_RUN`): whenever both variables are set it sends what the run read to the game
+library, even in a dry run, because that is the owner's own service and not a write to
+TrueAchievements or Deku Deals. To turn it off, unset the variables.
 
 Credentials come only from the environment. They are never logged, put in a notification or task,
 or passed on a command line; every log line and report is also scrubbed of the configured secret
