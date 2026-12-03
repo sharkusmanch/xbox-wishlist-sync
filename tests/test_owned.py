@@ -2,7 +2,8 @@
 import pytest
 
 from wsync.owned import (OwnedGame, acquisition, evidence, game_key, hint, is_noise, match_keys,
-                         order_line_amounts, order_totals, owned_games, same_game, summarize)
+                         order_line_amounts, order_totals, owned_games, product_entries, same_game,
+                         summarize)
 from wsync.xbox import Product
 
 
@@ -304,3 +305,88 @@ def test_pc_only_and_catalog_gaps_and_filtering():
     assert not games[("NC1",)].pc_only          # not in the catalog
     assert games[("G8", "G9")].gen == ("ConsoleGen8", "ConsoleGen9")
     assert len(games) == 3                       # demo and DLC left out
+
+
+def _mixed():
+    items = [_lic("G1", orderId="O1", acquiredDate="2024-01-02T03:04:05Z"), _lic("G2"),
+             _lic("DLC", productKind="Durable"), _lic("DEMO"), _lic("TRIAL", isTrial=True),
+             _lic("GONE", status="Revoked"), _lic("APP", productKind="Application"), {"status": "Active"}]
+    orders = [{"orderId": "O1", "orderState": "Purchased", "orderPlacedDate": "2024-01-02T03:00:00Z",
+               "orderLineItems": [{"productId": "G1", "totalAmount": 10},  # product already listed
+                                  {"productId": "OO", "productType": "Game", "title": "Order Only", "totalAmount": 5},
+                                  {"productId": "RF", "productType": "Game", "totalAmount": 5,
+                                   "billingState": "Refunded"},
+                                  {"totalAmount": 1}]},
+              {"orderId": "O2", "orderState": "Refunded",
+               "orderLineItems": [{"productId": "G1"}, {"productId": "X"}]}]
+    catalog = {"G1": prod("G1", "Alpha Quest", gen=("ConsoleGen8",)), "G2": prod("G2", "Bravo Run"),
+               "DLC": prod("DLC", "Alpha Quest Map Pack", kind="Durable"), "DEMO": prod("DEMO", "Bravo Run Demo"),
+               "TRIAL": prod("TRIAL", "Trial Game"), "GONE": prod("GONE", "Gone Game"),
+               "APP": prod("APP", "Some App", kind="Application")}
+    return items, orders, catalog
+
+
+def test_one_entry_per_product_with_its_own_evidence():
+    items = [_lic("X1", orderId="O1"), _lic("X2", orderId="O2")]
+    orders = [{"orderId": "O1", "orderState": "Purchased", "orderLineItems": [{"productId": "X1", "totalAmount": 20}]},
+              {"orderId": "O2", "orderState": "Purchased", "orderLineItems": [{"productId": "X2", "totalAmount": 0}]}]
+    catalog = {"X1": prod("X1", "Gamma One", gen=("ConsoleGen8",)), "X2": prod("X2", "Gamma One - Deluxe Edition")}
+    entries, _ = product_entries(items, orders, catalog)
+    by = {e["key"]: e for e in entries}
+    assert by["X1"]["fields"]["evidence"] == "paid" and by["X2"]["fields"]["evidence"] == "free"
+    assert by["X1"]["fields"]["gens"] == ["ConsoleGen8"] and by["X2"]["fields"]["gens"] == ["ConsoleGen9"]
+    assert by["X1"] == {"key": "X1", "title": "Gamma One", "kind": "game", "fields": {
+        "evidence": "paid", "acquisition": "bought", "platforms": ["PC", "Xbox"], "gens": ["ConsoleGen8"],
+        "acquired": None, "game_key": "gamma one"}}
+    games = owned_games(items, orders, catalog)
+    assert len(games) == 1 and games[0].pids == ("X1", "X2")
+
+
+def test_entries_are_exactly_the_products_owned_games_folds():
+    items, orders, catalog = _mixed()
+    entries, _ = product_entries(items, orders, catalog)
+    assert {e["key"] for e in entries} == {pid for g in owned_games(items, orders, catalog) for pid in g.pids}
+    assert {e["key"] for e in entries} == {"G1", "G2", "OO"}
+    assert [e["key"] for e in entries] == ["G1", "G2", "OO"]  # by title: Alpha Quest, Bravo Run, Order Only
+
+
+def test_entry_acquired_is_the_products_latest_in_utc_iso_text():
+    items, orders, catalog = _mixed()
+    by = {e["key"]: e for e in product_entries(items, orders, catalog)[0]}
+    assert by["G1"]["fields"]["acquired"] == "2024-01-02T03:04:05+00:00"
+    assert by["G2"]["fields"]["acquired"] is None
+
+
+def test_a_product_without_platform_data_keeps_empty_lists():
+    entries, _ = product_entries([_lic("B1")], [], {"B1": prod("B1", "Delta Bundle", platforms=(), gen=())})
+    assert len(entries) == 1 and entries[0]["fields"]["platforms"] == [] and entries[0]["fields"]["gens"] == []
+
+
+def test_pc_and_xbox_are_both_kept():
+    entries, _ = product_entries([_lic("B1")], [], {"B1": prod("B1", "Delta Game", platforms=("Xbox", "PC"))})
+    assert entries[0]["fields"]["platforms"] == ["PC", "Xbox"]
+
+
+def test_every_record_is_accounted_for():
+    items, orders, catalog = _mixed()
+    _, acc = product_entries(items, orders, catalog)
+    # 8 items + 4 lines of O1 + 2 lines of O2; 4 records belong to the entries G1, G2, OO (G1 twice)
+    assert acc["inputs"] == acc["accounted"] == 14
+    assert acc["dropped"] == {"no-product-id": 2, "not-a-game": 2, "noise": 1, "not-owned": 2,
+                              "line-not-kept": 1, "order-not-purchased": 2}
+
+
+def test_a_malformed_record_is_not_accounted():
+    items, orders, catalog = _mixed()
+    _, base = product_entries(items, orders, catalog)
+    _, acc = product_entries(items + ["junk"], orders + [{"orderId": "O9", "orderLineItems": "x"}], catalog)
+    assert acc["inputs"] == acc["accounted"] + 2
+    assert acc["accounted"] == base["accounted"] and acc["dropped"] == base["dropped"]
+
+
+def test_untitled_product_uses_its_id_as_title():
+    entries, _ = product_entries([_lic("UNT")], [], {"UNT": prod("UNT", "")})
+    assert entries[0]["title"] == "UNT" and entries[0]["fields"]["game_key"] == "UNT"
+    entries, _ = product_entries([], [{"orderId": "O", "orderState": "Purchased", "orderLineItems": [
+        {"productId": "UNT2", "productType": "Game", "totalAmount": 1}]}], {})
+    assert entries[0]["title"] == "UNT2"

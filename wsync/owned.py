@@ -267,6 +267,76 @@ def owned_games(items, orders, catalog: dict[str, Product]) -> list[OwnedGame]:
     return sorted(out, key=lambda g: g.title.lower())
 
 
+def product_entries(items, orders, catalog: dict[str, Product]) -> tuple[list[dict], dict]:
+    """One entry per Store product `owned_games` folds (owned, kind Game, not noise), unfolded: each with its own
+    evidence, acquisition, platforms, generations and latest acquisition. Also the accounting: every input record
+    (an item, an order line, or an order whose lines are not a list) is put in exactly one place, so a reader can
+    tell a complete read from a truncated one. A record that cannot be classified (not a dict; an order whose
+    lines are not a list) counts in `inputs` only, so `accounted < inputs`."""
+    accounted = 0
+    dropped: dict[str, int] = {}
+    clean_items = [it for it in items if isinstance(it, dict)]
+    clean_orders = []
+    for o in orders:
+        if isinstance(o, dict) and isinstance(o.get("orderLineItems"), list):
+            clean_orders.append(dict(o, orderLineItems=[li for li in o["orderLineItems"] if isinstance(li, dict)]))
+    inputs = len(items) + sum(len(o["orderLineItems"]) if isinstance(o, dict) and isinstance(o.get("orderLineItems"), list)
+                              else 1 for o in orders)
+
+    lines, totals = order_line_amounts(clean_orders), order_totals(clean_orders)
+    licences: dict[str, list] = {}
+    for it in clean_items:
+        if (it.get("status") or "Active") == "Active" and not it.get("isTrial") and it.get("skuType") != "Trial":
+            licences.setdefault(it.get("productId"), []).append(it)
+    latest = _latest(licences, clean_orders)
+    paid: dict[str, float] = {}
+    for (_, pid), amt in lines.items():
+        paid[pid] = max(paid.get(pid, 0.0), amt)
+
+    entries, fate = [], {}  # fate: product ID -> None (an entry) or the reason its records are dropped
+    for r in summarize(clean_items, clean_orders, catalog):
+        pid = r["product_id"]
+        if not r["owned"]:
+            fate[pid] = "not-owned"
+        elif r["kind"] != "Game":
+            fate[pid] = "not-a-game"
+        elif is_noise(r["title"]):
+            fate[pid] = "noise"
+        else:
+            fate[pid] = None
+            c = catalog.get(pid)
+            when = latest.get(pid)
+            entries.append({"key": pid, "title": r["title"] or pid, "kind": "game", "fields": {
+                "evidence": evidence(pid, licences.get(pid, []), lines, totals, paid.get(pid)),
+                "acquisition": acquisition(pid, licences.get(pid, []), lines, paid.get(pid), totals),
+                "platforms": sorted(c.platforms) if c else [], "gens": sorted(c.gen) if c else [],
+                "acquired": when.astimezone(timezone.utc).isoformat() if when else None,
+                "game_key": game_key(r["title"]) or pid}})
+
+    def settle(reason):
+        nonlocal accounted
+        accounted += 1
+        if reason:
+            dropped[reason] = dropped.get(reason, 0) + 1
+
+    for it in clean_items:
+        pid = it.get("productId")
+        settle("no-product-id" if not pid else fate[pid])
+    for o in clean_orders:
+        for li in o["orderLineItems"]:
+            pid = li.get("productId")
+            if o.get("orderState") != "Purchased":
+                settle("order-not-purchased")
+            elif not pid:
+                settle("no-product-id")
+            elif not _line_kept(li):
+                settle("line-not-kept")
+            else:
+                settle(fate[pid])
+    entries.sort(key=lambda e: (e["title"].lower(), e["key"]))
+    return entries, {"inputs": inputs, "accounted": accounted, "dropped": dropped}
+
+
 # ---------------------------------------------------------------- title keys
 
 def _words(t):
