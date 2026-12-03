@@ -390,3 +390,17 @@ def test_untitled_product_uses_its_id_as_title():
     entries, _ = product_entries([], [{"orderId": "O", "orderState": "Purchased", "orderLineItems": [
         {"productId": "UNT2", "productType": "Game", "totalAmount": 1}]}], {})
     assert entries[0]["title"] == "UNT2"
+
+
+@pytest.mark.parametrize("order", [{"orderState": "Purchased"}, {"orderState": "Purchased", "orderLineItems": None}])
+def test_an_order_without_line_items_has_no_records_to_account_for(order):
+    items, orders, catalog = _mixed()
+    _, base = product_entries(items, orders, catalog)
+    _, acc = product_entries(items, orders + [order], catalog)
+    assert acc == base and acc["inputs"] == acc["accounted"]
+
+
+def test_an_order_whose_lines_are_not_a_list_is_one_unaccounted_record():
+    items, orders, catalog = _mixed()
+    _, acc = product_entries(items, orders + [{"orderState": "Purchased", "orderLineItems": "x"}], catalog)
+    assert acc["inputs"] == acc["accounted"] + 1

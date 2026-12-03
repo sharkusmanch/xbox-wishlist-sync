@@ -278,10 +278,12 @@ def product_entries(items, orders, catalog: dict[str, Product]) -> tuple[list[di
     clean_items = [it for it in items if isinstance(it, dict)]
     clean_orders = []
     for o in orders:
-        if isinstance(o, dict) and isinstance(o.get("orderLineItems"), list):
-            clean_orders.append(dict(o, orderLineItems=[li for li in o["orderLineItems"] if isinstance(li, dict)]))
-    inputs = len(items) + sum(len(o["orderLineItems"]) if isinstance(o, dict) and isinstance(o.get("orderLineItems"), list)
-                              else 1 for o in orders)
+        if isinstance(o, dict) and (o.get("orderLineItems") is None or isinstance(o["orderLineItems"], list)):
+            clean_orders.append(dict(o, orderLineItems=[li for li in o.get("orderLineItems") or []
+                                                        if isinstance(li, dict)]))
+    inputs = len(items) + sum(1 if not isinstance(o, dict) or not (o.get("orderLineItems") is None
+                                                                   or isinstance(o["orderLineItems"], list))
+                              else len(o.get("orderLineItems") or []) for o in orders)
 
     lines, totals = order_line_amounts(clean_orders), order_totals(clean_orders)
     licences: dict[str, list] = {}
