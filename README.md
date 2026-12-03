@@ -15,7 +15,7 @@ missing, stale, empty or has shrunk sharply since the last run.
 ## Running
 
 ```
-python -m wsync [--only deku|ta|collection|library] [--dry-run | --apply] [--no-report] [--accept-feed-count N]
+python -m wsync [--only deku|ta|collection|library|push] [--dry-run | --apply] [--no-report] [--accept-feed-count N]
 ```
 
 - `--dry-run` / `--apply` override `DRY_RUN`. With neither, `DRY_RUN` decides, and anything but
@@ -24,7 +24,9 @@ python -m wsync [--only deku|ta|collection|library] [--dry-run | --apply] [--no-
   list are left as they are. `--only collection` runs only the Deku collection step: no feed is
   read and no wishlist is touched (it needs both logins). `--only library` runs only the
   library step (below): no feed, no wishlist, no Deku (it needs the TrueAchievements login and the
-  Microsoft token). `--only deku|ta|collection` skip the library step.
+  Microsoft token). `--only deku|ta|collection` skip the library step. `--only push` runs only
+  the push step (see `GAME_LIBRARY_URL` below): it delivers what is already pending and reads
+  nothing. `--only deku|ta` skip the push step.
 - `--no-report` sends nothing to Vikunja or Apprise; the plan is only logged. Use it for local
   runs.
 - Exit code 0 means a clean run; 1 means a list-level failure (feed, state or overrides
@@ -72,7 +74,17 @@ report.
 | `WSYNC_TA_GAP`, `WSYNC_TA_JITTER` | Seconds from one TrueAchievements request's start to the next: the gap (default 4.0) plus up to the jitter at random (default 3.0). One meter paces every TA request of a run, redirect hops, login pages and Cloudflare clearances included |
 | `WSYNC_TA_DAILY_BUDGET` | The most TA requests a UTC day, across its runs, clearances included (default 300); counted in the state file |
 | `WSYNC_TA_BUDGET_WISHLIST`, `WSYNC_TA_BUDGET_LIBRARY`, `WSYNC_TA_BUDGET_COLLECTION`, `WSYNC_TA_BUDGET_OTHER` | Each step's share of that day (defaults 80, 160, 60, 20); the wishlist share also covers the Disc to Digital lists. A step without room for its next unit of TA work stops quietly (a warning: no issue, no back-off, its problem tasks left as they are); while the wishlist share or the ceiling is spent, one Vikunja task a UTC day, "TrueAchievements request budget spent", says so (it closes at the first run of a later day with room). A share or ceiling of 0 turns those requests off: they are refused quietly and never reported as spent (no task) |
+| `GAME_LIBRARY_URL`, `GAME_LIBRARY_TOKEN` | The game library service's base URL (e.g. `https://library.example`) and its ingest token for the `xbox-ta` and `xbox-microsoft` sources. The push step is off until both are set (one warning a run while only one is) |
 | `COLLECTION_360_DRY_RUN` | Xbox 360 games in the collection step: `true` (default) lists them in their own review task; `false` adds them. A dry collection step is always dry here too |
+
+The **push step** runs last in every run that runs the library or the collection step: it sends
+the game library the TrueAchievements collection rows and the Microsoft licences per Store
+product that those steps read, each read once (`PUT /v1/sources/{id}/snapshot`, with the read's
+time as both its generation and its attempt time), and reports a failed read once
+(`POST /v1/sources/{id}/attempts`). What is pending waits in the state file's `outbox` and is
+offered again at the next run until the service accepts it. Nothing it does is a failure of the
+run: a refused or unreachable service is a warning, so the exit code and failure pings are as
+without it. It is off until both `GAME_LIBRARY_URL` and `GAME_LIBRARY_TOKEN` are set.
 
 Credentials come only from the environment. They are never logged, put in a notification or task,
 or passed on a command line; every log line and report is also scrubbed of the configured secret

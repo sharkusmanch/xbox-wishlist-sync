@@ -386,12 +386,18 @@ class Harness:
         self.clock = 0.0
         self.now = NOW
         self.xbox = None
+        self.gamelib = None  # the game library's transport (tests/test_push.py)
         self.metered = False  # True: every FakeTA call is a request the run's TA meter counts or refuses
 
     def make_xbox_http(self):
         if self.xbox is None:
             raise AssertionError("a Microsoft request in a test without the library step")
         return self.xbox
+
+    def make_gamelib_http(self):
+        if self.gamelib is None:
+            raise AssertionError("a game library request in a test without the push step")
+        return self.gamelib
 
     def last_issues(self):
         """The issues of the last failure ping (the ping is deduplicated, so read the latest one)."""
@@ -421,7 +427,8 @@ class Harness:
 
         return Deps(make_deku=make_deku, make_ta=make_ta, make_reporter=lambda cfg: self.reporter,
                     refresh_verdicts=verdicts, now=lambda: self.now, monotonic=mono,
-                    sleep=self.deku.sleep, rand=lambda: 0.0, make_xbox_http=self.make_xbox_http)
+                    sleep=self.deku.sleep, rand=lambda: 0.0, make_xbox_http=self.make_xbox_http,
+                    make_gamelib_http=self.make_gamelib_http)
 
     def run(self):
         return run(self.cfg, self.deps())

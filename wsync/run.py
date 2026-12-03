@@ -17,6 +17,8 @@ Order (each list is handled independently; a failure on one never blocks the oth
      collection, add-only.
   Steps 8 and 9 start after the wishlist step has finished and saved its state; their failures are
   issues of their own, and nothing in them can change what an earlier step did.
+ 10. the push step (`wsync.push`), last: the library reads recorded in the outbox go to the game library
+     (GAME_LIBRARY_URL); off until it and GAME_LIBRARY_TOKEN are set. Never an issue, only warnings.
 
 Safety rules beyond the planner's:
   - every Xbox item gets a Match on every list it is mirrored to; a failed lookup is
@@ -60,6 +62,7 @@ from wsync.meter import TAMeter
 from wsync.match import Match, base_title, norm, pick, strip_edition_noise
 from wsync.overrides import SKIP, OverridesError, load_collection_overrides, load_library_overrides, load_overrides
 from wsync.plan import XBOX_PLATFORMS, Entry, ListPlan, Plan, Problem, build_plan, is_transient, transient
+from wsync.push import run_push_step
 from wsync.state import State, load_state, save_state
 from wsync.ta import AlreadyListed
 from wsync.ta import AuthError as TAAuthError
@@ -71,6 +74,7 @@ log = logging.getLogger("wsync")
 LISTS = ("deku", "ta")
 COLLECTION = "collection"  # `--only collection`: the Deku collection step alone
 LIBRARY = "library"  # `--only library`: the library step alone
+PUSH = "push"  # `--only push`: the push step alone
 LIBRARY_AFTER = dtime(12, 30)  # WSYNC_LIBRARY_AFTER's default (UTC): just after TA's own daily purchase import
 LABEL = {"deku": "Deku Deals", "ta": "TrueAchievements"}
 KIND = {"deku": "unmatched-deku", "ta": "unmatched-ta"}
@@ -143,6 +147,9 @@ class Config:
     ta_budget_library: int = 160  # WSYNC_TA_BUDGET_LIBRARY: the library step's share
     ta_budget_collection: int = 60  # WSYNC_TA_BUDGET_COLLECTION: the collection step's share
     ta_budget_other: int = 20  # WSYNC_TA_BUDGET_OTHER: requests made outside any step
+    push: bool = True  # run the push step (off with --only deku|ta); it is off anyway until both settings below are set
+    game_library_url: str | None = None  # GAME_LIBRARY_URL: the game library service's base URL
+    game_library_token: str | None = field(default=None, repr=False)  # GAME_LIBRARY_TOKEN: its ingest token
 
     @property
     def state_dir(self) -> Path:
@@ -152,7 +159,8 @@ class Config:
         """Every configured secret, in the forms it might take in a URL or message."""
         out: set[str] = set()
         for value in (self.deku_email, self.deku_password, self.deku_wishlist_id, self.ta_gamertag,
-                      self.ta_password, self.vikunja_token, self.apprise_url, self.xbox_refresh_token):
+                      self.ta_password, self.vikunja_token, self.apprise_url, self.xbox_refresh_token,
+                      self.game_library_token or ""):
             out |= secret_forms(value)
         return sorted(out, key=len, reverse=True)
 
@@ -226,8 +234,8 @@ def config_from(argv: list[str], env) -> Config:
         prog="python -m wsync",
         description="Mirror the Xbox wishlist feed onto Deku Deals and TrueAchievements.",
     )
-    p.add_argument("--only", choices=(*LISTS, COLLECTION, LIBRARY),
-                   help="sync one list only, or run only the Deku collection step or the library step")
+    p.add_argument("--only", choices=(*LISTS, COLLECTION, LIBRARY, PUSH),
+                   help="sync one list only, or run only the Deku collection step, the library step or the push step")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", dest="mode", action="store_const", const="dry",
                       help="plan only, write nothing (overrides DRY_RUN)")
@@ -267,7 +275,7 @@ def config_from(argv: list[str], env) -> Config:
         vikunja_token=env.get("VIKUNJA_TOKEN", ""),
         apprise_url=env.get("APPRISE_URL", ""),
         dry_run=dry,
-        lists=() if a.only in (COLLECTION, LIBRARY) else (a.only,) if a.only else LISTS,
+        lists=() if a.only in (COLLECTION, LIBRARY, PUSH) else (a.only,) if a.only else LISTS,
         collection=a.only in (None, COLLECTION),
         collection_dry_run=collection_dry,
         collection_360_dry_run=collection_360_dry,
@@ -290,6 +298,9 @@ def config_from(argv: list[str], env) -> Config:
         ta_budget_library=_count_env(env, "WSYNC_TA_BUDGET_LIBRARY", Config.ta_budget_library),
         ta_budget_collection=_count_env(env, "WSYNC_TA_BUDGET_COLLECTION", Config.ta_budget_collection),
         ta_budget_other=_count_env(env, "WSYNC_TA_BUDGET_OTHER", Config.ta_budget_other),
+        push=a.only not in LISTS,
+        game_library_url=(env.get("GAME_LIBRARY_URL") or "").strip() or None,
+        game_library_token=(env.get("GAME_LIBRARY_TOKEN") or "").strip() or None,
     )
 
 
@@ -456,6 +467,7 @@ class Deps:
     sleep: Callable[[float], None] = time.sleep  # the collection step's pacing, and the TA meter's
     rand: Callable[[], float] = random.random  # the TA meter's jitter
     make_xbox_http: Callable[[], Http] = UrllibHttp  # the library step's Microsoft transport
+    make_gamelib_http: Callable[[], Http] = UrllibHttp  # the push step's game library transport
 
 
 # --------------------------------------------------------------------------- title helpers
@@ -865,6 +877,8 @@ class _Run:
         if cfg.collection:
             with self.meter.step_as("collection"):
                 self._collection()
+        if cfg.push:
+            self._push()
         self._ta_budget()
         return self._finish()
 
@@ -1006,6 +1020,36 @@ class _Run:
             save_state(cfg.state, self.state)
         except Exception as e:  # noqa: BLE001
             self.issue(f"state not saved after the Deku collection step ({type(e).__name__})")
+
+    # ---- 10. the push step
+
+    def _push(self) -> None:
+        """Runs last, after every step that reads: delivers the outbox to the game library (`wsync.push`). Off,
+        silently, until GAME_LIBRARY_URL and GAME_LIBRARY_TOKEN are set (one warning a run while only one is). Never an
+        issue: whatever happens here is a warning, so the run's exit code and failure ping are what they were without
+        it. Terminated (a BaseException) passes through."""
+        cfg = self.cfg
+        if not cfg.game_library_url and not cfg.game_library_token:
+            return
+        if not (cfg.game_library_url and cfg.game_library_token):
+            self.say("push: step off: GAME_LIBRARY_URL and GAME_LIBRARY_TOKEN must both be set", logging.WARNING)
+            return
+        if self.past_deadline():
+            self.say("push: step not started, past the write deadline; next run", logging.WARNING)
+            return
+        try:
+            http = self.deps.make_gamelib_http()
+        except Exception as e:  # noqa: BLE001
+            self.say(f"push: client setup failed ({type(e).__name__})", logging.WARNING)
+            return
+        try:
+            run_push_step(self, http, self.state, cfg, self.deps.now())
+        except Exception as e:  # noqa: BLE001 - never let the step change the run
+            self.say(f"push: step aborted by an unexpected error ({type(e).__name__})", logging.WARNING)
+        try:
+            save_state(cfg.state, self.state)
+        except Exception as e:  # noqa: BLE001
+            self.say(f"push: state not saved after the push step ({type(e).__name__})", logging.WARNING)
 
     # ---- 1. feed
 
