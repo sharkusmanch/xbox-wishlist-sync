@@ -2,10 +2,13 @@
 read, for a later step to deliver. Every title and product ID here is fictional."""
 
 import json
+import logging
 from datetime import timedelta
 
+import wsync.library
+
 from test_collection_step import GAMES, only_collection, row
-from test_library_step import library_only, pid, tasks
+from test_library_step import DAY, library_only, lines, pid, tasks
 from test_run import NOW
 from wsync import outbox
 from wsync.state import State, load_state, save_state
@@ -150,3 +153,64 @@ def test_a_later_run_of_the_same_pass_records_nothing_new(tmp_path):
     state = load_state(h.cfg.state)
     assert state.library["last_pass"] == "2026-11-01"  # the second run was the pass's, from pass.owned
     assert outbox.slot(state, outbox.MICROSOFT) == first
+
+
+def _two_day_pass(tmp_path, caplog):
+    """Two days' passes, the second unfinished (one lookup a run): the library state, exit code,
+    pings, tasks and library log lines of the second day's run."""
+    h = library_only(tmp_path, library_lookups=1)
+    h.xbox.own(pid(1), "Example Seeking 1")
+    h.xbox.own(pid(2), "Example Seeking 2")
+    assert h.run() == 0
+    h.xbox.own(pid(3), "Example Seeking 3")  # two new games to look up: the second day's pass takes two runs
+    h.xbox.own(pid(4), "Example Seeking 4")
+    h.now = NOW + DAY
+    caplog.clear()
+    code = h.run()
+    seen = [(r.levelno, r.getMessage()) for r in caplog.records if r.getMessage().startswith("library:")]
+    return h, code, seen
+
+
+def test_a_failure_building_the_entries_never_changes_the_library_step(tmp_path, caplog, monkeypatch):
+    caplog.set_level(logging.INFO)
+    base, base_code, base_seen = _two_day_pass(tmp_path / "base", caplog)
+    calls = []
+
+    def broken(items, orders, catalog):
+        calls.append(1)
+        if len(calls) == 2:  # the second day's read
+            raise RuntimeError(f"entry for {pid(1)} at 47.31")
+        return real(items, orders, catalog)
+
+    real = wsync.library.product_entries
+    monkeypatch.setattr(wsync.library, "product_entries", broken)
+    h, code, seen = _two_day_pass(tmp_path / "broken", caplog)
+    assert len(calls) == 2
+    state, base_state = load_state(h.cfg.state), load_state(base.cfg.state)
+    assert code == base_code == 0 and state.library == base_state.library
+    assert state.library["pass"]["owned"] and h.reporter.notes == base.reporter.notes
+    assert h.reporter.library_tasks == base.reporter.library_tasks and h.reporter.problems == base.reporter.problems
+    extra = [m for m in seen if m not in base_seen]
+    assert extra == [(logging.WARNING, extra[0][1])] and "RuntimeError" in extra[0][1]
+    assert pid(1) not in extra[0][1] and "47.31" not in extra[0][1]  # the class only, never the text
+    assert [m for m in seen if m != extra[0]] == base_seen
+    slot = outbox.slot(state, outbox.MICROSOFT)
+    assert slot["failed"] == {"attempt_at": (NOW + DAY).isoformat(), "stage": "microsoft-read",
+                              "reason": "EntriesFailed"}
+    assert slot["generation"] == NOW.isoformat()  # the first day's read stays pending
+    assert [e["key"] for e in slot["entries"]] == [pid(1), pid(2)]  # and its entries
+
+
+def test_malformed_microsoft_data_is_a_failed_read_as_before(tmp_path, monkeypatch):
+    def malformed(items, orders, catalog):
+        raise KeyError("orderLineItems")
+
+    monkeypatch.setattr(wsync.library, "owned_games", malformed)
+    h = library_only(tmp_path)
+    h.xbox.own(pid(1), "Example Mending 01")
+    assert h.run() == 1
+    assert "Microsoft licences and orders could not be read (KeyError)" in h.last_issues()[0]
+    state = load_state(h.cfg.state)
+    assert state.library["failed"]["at"] == NOW.isoformat()
+    assert outbox.slot(state, outbox.MICROSOFT)["failed"] == {"attempt_at": NOW.isoformat(),
+                                                             "stage": "microsoft-read", "reason": "MalformedData"}

@@ -733,19 +733,31 @@ def _owned(run, http, state, lib: dict, today: str, now: datetime) -> list[Owned
                           "retried after 6 h") from None
     try:
         games = owned_games(items, orders, catalog)
-        entries, accounting = product_entries(items, orders, catalog)
     except Exception as e:  # noqa: BLE001 - malformed licences or orders
         outbox.read_failed(state, outbox.MICROSOFT, now.isoformat(), "microsoft-read", "MalformedData")
         raise _ReadFailed(f"library step: Microsoft licences and orders could not be read ({type(e).__name__}), "
                           "nothing planned or written; retried after 6 h") from None
+    _record_entries(run, state, now, items, orders, catalog)
     run.say(f"library: Microsoft: {len(items)} licences, {len(orders)} orders, {len(catalog)} catalog products; "
             f"{len(games)} games owned")
     _keep_owned(lib, today, games)
+    return games
+
+
+def _record_entries(run, state, now: datetime, items: list, orders: list, catalog: dict) -> None:
+    """Record the Microsoft read in the outbox: its per-product entries and their accounting. Never changes the
+    step: a failure to build them is recorded as a failed read and a warning naming only its exception type."""
+    try:
+        entries, accounting = product_entries(items, orders, catalog)
+    except Exception as e:  # noqa: BLE001 - the outbox never fails the step
+        outbox.read_failed(state, outbox.MICROSOFT, now.isoformat(), "microsoft-read", "EntriesFailed")
+        run.say(f"library: the Microsoft read's per-product entries could not be built ({type(e).__name__}); "
+                "not recorded for delivery", logging.WARNING)
+        return
     outbox.read_ok(state, outbox.MICROSOFT, now.isoformat(), entries=entries, completeness={
         "proof": "pagination",
         "chains": [{"name": "licences", "exhausted": True}, {"name": "orders", "exhausted": True}],
         "inputs": accounting["inputs"], "accounted": accounting["accounted"]})
-    return games
 
 
 def _keep_owned(lib: dict, today: str, games: list[OwnedGame]) -> None:
