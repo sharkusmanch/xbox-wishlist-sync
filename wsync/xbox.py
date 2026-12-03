@@ -264,7 +264,8 @@ def _page_items(status: int, body: dict, what: str) -> list:
 
 
 def fetch_collections(http: Http, s: Session, market: str = "US") -> list[dict]:
-    """Every licence on the account (all validity types). Any failed page raises: nothing partial."""
+    """Every licence on the account (all validity types). The read ends only on a page with no continuation
+    token (an empty page that still carries one is followed). Any failed page raises: nothing partial."""
     body = {"maxPageSize": 100, "excludeDuplicates": True, "market": market, "validityType": "All",
             "beneficiaries": [{"identityType": "xuid", "identityValue": s.xuid,
                                "localTicketReference": "xbox-library"}]}
@@ -273,10 +274,9 @@ def fetch_collections(http: Http, s: Session, market: str = "US") -> list[dict]:
     for _ in range(MAX_PAGES):
         page = dict(body, continuationToken=token) if token else dict(body)
         status, j = http.request("POST", COLLECTIONS_URL, json_body=page, headers=s.headers("store"))
-        got = _page_items(status, j, "Collections query")
-        items += got
+        items += _page_items(status, j, "Collections query")
         token = j.get("continuationToken")
-        if not token or not got:
+        if not token:
             return items
     raise XboxError("Collections query failed: too many pages")
 

@@ -253,6 +253,21 @@ def test_a_page_without_an_items_list_is_a_failed_read_not_the_end():
             xbox.fetch_orders(http, SESSION)
 
 
+def test_an_empty_page_with_a_token_is_not_the_end():
+    http = Pages((200, {"items": [{"productId": "P1"}], "continuationToken": "N2"}),
+                 (200, {"items": [], "continuationToken": "N3"}),
+                 (200, {"items": [{"productId": "P2"}]}))
+    assert [i["productId"] for i in xbox.fetch_collections(http, SESSION)] == ["P1", "P2"]
+    assert len(http.calls) == 3
+
+
+def test_empty_pages_that_never_end_are_a_failed_read(monkeypatch):
+    monkeypatch.setattr(xbox, "MAX_PAGES", 5)
+    http = Pages(*[(200, {"items": [], "continuationToken": f"N{i}"}) for i in range(5)])
+    with pytest.raises(XboxError, match="too many pages"):
+        xbox.fetch_collections(http, SESSION)
+
+
 class _Answer:
     def __init__(self, status, raw):
         self.status, self._raw = status, raw
