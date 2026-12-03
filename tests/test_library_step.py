@@ -433,6 +433,7 @@ def test_an_incomplete_ta_read_writes_nothing(tmp_path):
     assert not [c for c in h.ta.calls if c[0] in ("page", "gc-add", "gc-set")]
     lib = library_state(h)
     assert "90 of 100" in lib["failed"]["issue"] and "last_pass" not in lib
+    assert load_state(h.cfg.state).outbox["xbox-ta"]["failed"]["stage"] == "collection-read"
 
 
 def test_a_failed_ta_collection_read_backs_off_6h_without_failing_the_runs_between(tmp_path, caplog):

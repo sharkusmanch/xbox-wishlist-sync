@@ -1,0 +1,152 @@
+"""The outbox: each library read's outcome (its generation, or that it failed), recorded in state by the steps that
+read, for a later step to deliver. Every title and product ID here is fictional."""
+
+import json
+from datetime import timedelta
+
+from test_collection_step import GAMES, only_collection, row
+from test_library_step import library_only, pid, tasks
+from test_run import NOW
+from wsync import outbox
+from wsync.state import State, load_state, save_state
+from wsync.ta import IncompleteRead
+
+H = timedelta(hours=1)
+
+
+def test_read_ok_then_failed_then_ok():
+    state = State()
+    assert outbox.slot(state, outbox.TA) == {"generation": None, "pushed": None, "failed": None, "reported": None}
+    outbox.slot(state, outbox.TA).update(pushed="2026-10-31T12:00:00+00:00", reported="2026-10-31T13:00:00+00:00")
+
+    outbox.read_ok(state, outbox.TA, "2026-11-01T12:00:00+00:00")
+    assert state.outbox[outbox.TA] == {"generation": "2026-11-01T12:00:00+00:00", "failed": None,
+                                       "pushed": "2026-10-31T12:00:00+00:00",
+                                       "reported": "2026-10-31T13:00:00+00:00"}
+
+    outbox.read_failed(state, outbox.TA, "2026-11-01T13:00:00+00:00", "collection-read", "IncompleteRead")
+    assert state.outbox[outbox.TA] == {"generation": "2026-11-01T12:00:00+00:00",
+                                       "failed": {"attempt_at": "2026-11-01T13:00:00+00:00",
+                                                  "stage": "collection-read", "reason": "IncompleteRead"},
+                                       "pushed": "2026-10-31T12:00:00+00:00",
+                                       "reported": "2026-10-31T13:00:00+00:00"}
+
+    outbox.read_ok(state, outbox.TA, "2026-11-01T14:00:00+00:00")
+    assert state.outbox[outbox.TA] == {"generation": "2026-11-01T14:00:00+00:00", "failed": None,
+                                       "pushed": "2026-10-31T12:00:00+00:00",
+                                       "reported": "2026-10-31T13:00:00+00:00"}
+
+
+def test_the_microsoft_slot_keeps_the_pending_generations_entries_and_completeness():
+    state = State()
+    entries = [{"key": pid(1), "title": "Example Twin"}]
+    completeness = {"proof": "pagination", "inputs": 2, "accounted": 2}
+    outbox.read_ok(state, outbox.MICROSOFT, "2026-11-01T12:00:00+00:00", entries=entries, completeness=completeness)
+    outbox.read_failed(state, outbox.MICROSOFT, "2026-11-02T12:00:00+00:00", "microsoft-read", "XboxError")
+    slot = outbox.slot(state, outbox.MICROSOFT)
+    assert slot["generation"] == "2026-11-01T12:00:00+00:00"  # a failed read keeps the pending generation's data
+    assert slot["entries"] == entries and slot["completeness"] == completeness
+    assert slot["failed"]["stage"] == "microsoft-read" and outbox.slot(state, outbox.TA)["generation"] is None
+
+
+def test_state_roundtrip_keeps_the_outbox(tmp_path):
+    state = State()
+    outbox.read_ok(state, outbox.MICROSOFT, "2026-11-01T12:00:00+00:00", entries=[{"key": pid(1)}],
+                   completeness={"inputs": 1, "accounted": 1})
+    outbox.read_failed(state, outbox.TA, "2026-11-01T12:00:00+00:00", "collection-read", "ReadFailed")
+    save_state(tmp_path / "state.json", state)
+    assert load_state(tmp_path / "state.json").outbox == state.outbox
+
+
+def test_state_from_an_older_image_loads_with_an_empty_outbox(tmp_path):
+    state = State(mapping={pid(1): {"deku": None}}, last_feed_count=3, ta_collection={"fetched": NOW.isoformat()},
+                  library={"last_pass": "2026-11-01"}, ta_budget_task="2026-11-01")
+    save_state(tmp_path / "state.json", state)
+    raw = json.loads((tmp_path / "state.json").read_text())
+    del raw["outbox"]
+    (tmp_path / "state.json").write_text(json.dumps(raw))
+    loaded = load_state(tmp_path / "state.json")
+    assert loaded.outbox == {}
+    assert loaded == state
+
+
+def test_collection_step_records_its_read(tmp_path):
+    h = only_collection(tmp_path, GAMES, [row(1, "Alpha Quest")])
+    assert h.run() == 0
+    state = load_state(h.cfg.state)
+    assert outbox.slot(state, outbox.TA)["generation"] == state.ta_collection["fetched"] == NOW.isoformat()
+    assert outbox.slot(state, outbox.TA)["failed"] is None
+
+
+def test_collection_step_records_a_failed_read(tmp_path):
+    h = only_collection(tmp_path, GAMES, [row(1, "Alpha Quest")])
+    assert h.run() == 0
+    h.ta.fail_collection = IncompleteRead("read 90 of 100 collection titles")
+    h.now = NOW + 25 * H
+    assert h.run() == 1
+    state = load_state(h.cfg.state)
+    assert state.ta_collection["last_attempt"] == (NOW + 25 * H).isoformat()
+    slot = outbox.slot(state, outbox.TA)
+    assert slot["failed"] == {"attempt_at": state.ta_collection["last_attempt"], "stage": "collection-read",
+                              "reason": "IncompleteRead"}
+    assert slot["generation"] == NOW.isoformat()  # the earlier good read's
+
+
+def test_library_step_records_the_microsoft_read_per_product(tmp_path):
+    h = library_only(tmp_path)
+    h.xbox.own(pid(1), "Example Twin")  # one paid game sold as two Store products
+    h.xbox.own(pid(2), "Example Twin")
+    assert h.run() == 0
+    slot = outbox.slot(load_state(h.cfg.state), outbox.MICROSOFT)
+    assert slot["generation"] == NOW.isoformat() and slot["failed"] is None
+    assert sorted(e["key"] for e in slot["entries"]) == [pid(1), pid(2)]
+    assert all(e["fields"]["evidence"] == "paid" for e in slot["entries"])
+    c = slot["completeness"]
+    assert c["proof"] == "pagination"
+    assert c["chains"] == [{"name": "licences", "exhausted": True}, {"name": "orders", "exhausted": True}]
+    assert c["inputs"] == c["accounted"] == 4  # two licences, two order lines
+    assert set(c) == {"proof", "chains", "inputs", "accounted"}
+
+
+def test_library_step_records_a_failed_microsoft_read(tmp_path):
+    h = library_only(tmp_path)
+    h.xbox.own(pid(1), "Example Mending 01")
+    h.xbox.fail["collections"] = 500
+    assert h.run() == 1
+    slot = outbox.slot(load_state(h.cfg.state), outbox.MICROSOFT)
+    assert slot["failed"] == {"attempt_at": NOW.isoformat(), "stage": "microsoft-read", "reason": "XboxError"}
+    assert slot["generation"] is None and "entries" not in slot
+
+
+def test_library_step_records_a_needed_sign_in(tmp_path):
+    h = library_only(tmp_path)
+    h.xbox.reject = True
+    assert h.run() == 0  # as before: no issue
+    assert len(tasks(h, "library-signin")) == 1 and tasks(h, "library-signin")[0] is not None
+    slot = outbox.slot(load_state(h.cfg.state), outbox.MICROSOFT)
+    assert slot["failed"] == {"attempt_at": NOW.isoformat(), "stage": "sign-in", "reason": "SignInNeeded"}
+
+
+def test_library_step_records_a_failed_ta_collection_read(tmp_path):
+    h = library_only(tmp_path)
+    h.xbox.own(pid(1), "Example Mending 01")
+    h.ta.fail_collection = IncompleteRead("read 90 of 100 collection titles")
+    assert h.run() == 1
+    state = load_state(h.cfg.state)
+    assert outbox.slot(state, outbox.TA)["failed"] == {"attempt_at": NOW.isoformat(), "stage": "collection-read",
+                                                       "reason": "ReadFailed"}
+    assert outbox.slot(state, outbox.MICROSOFT)["generation"] == NOW.isoformat()  # Microsoft was read first
+
+
+def test_a_later_run_of_the_same_pass_records_nothing_new(tmp_path):
+    h = library_only(tmp_path, library_lookups=1)
+    h.xbox.own(pid(1), "Example Seeking 1")
+    h.xbox.own(pid(2), "Example Seeking 2")  # two lookups, one a run: the pass takes two runs
+    assert h.run() == 0
+    first = outbox.slot(load_state(h.cfg.state), outbox.MICROSOFT)
+    assert first["generation"] == NOW.isoformat()
+    h.now = NOW + H
+    assert h.run() == 0
+    state = load_state(h.cfg.state)
+    assert state.library["last_pass"] == "2026-11-01"  # the second run was the pass's, from pass.owned
+    assert outbox.slot(state, outbox.MICROSOFT) == first

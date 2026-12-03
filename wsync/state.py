@@ -75,6 +75,9 @@ class State:
     # login back-off (see wsync.run): {"failed": iso, "fingerprint": SHA-256 of the TA password + the session file's
     # mtime, "issued": True once the episode's issue was raised}; empty after a login succeeds
     ta_login: dict = field(default_factory=dict)
+    # each library read's outcome for delivery (see wsync.outbox): source -> {"generation", "pushed", "failed",
+    # "reported"}, plus "entries" and "completeness" for Microsoft
+    outbox: dict = field(default_factory=dict)
 
 
 def load_state(path: Path) -> State:
@@ -100,6 +103,7 @@ def load_state(path: Path) -> State:
         ta_requests=data.get("ta_requests") or {},
         ta_budget_task=data.get("ta_budget_task"),
         ta_login=data.get("ta_login") or {},
+        outbox=data.get("outbox") or {},
     )
 
 

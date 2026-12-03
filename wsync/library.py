@@ -46,11 +46,11 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from .errors import TAError
-from . import library_report
+from . import library_report, outbox
 from .flaresolverr import FlareSolverrError
 from .overrides import SKIP
 from .owned import (BARE_PLATFORM, PLATFORM_SUFFIX, PLATFORM_TAG, TIER_PLAIN, OwnedGame, game_key, hint, match_keys,
-                    owned_games, same_game, shown_title)
+                    owned_games, product_entries, same_game, shown_title)
 from .ta import (ONE, SERIES, AlreadyListed, AuthError, BudgetSpent, ChangedOnTA, PageUnavailable, TAGame, TAPaused,
                  Unreachable)
 from .ta_coll import OwnedRow, read_requests
@@ -623,9 +623,9 @@ def run_library_step(run, ta, http, state, overrides: dict[str, dict], now: date
                 "requests); the pass goes on at a later run", logging.WARNING)
         return res
     try:
-        games = _owned(run, http, lib, today)
+        games = _owned(run, http, state, lib, today, now)
         gwg, ea_play = _lists(run, ta, lib, now)
-        rows = _pass_rows(run, ta, lib, today, now, read_requests(_known_size(state)))
+        rows = _pass_rows(run, ta, state, lib, today, now, read_requests(_known_size(state)))
     except TAPaused as e:  # a TA read held back: nothing planned or written, nothing stamped (the owned games kept)
         res.stopped = _paused(e)
         run.say(f"library: TrueAchievements read stopped ({_err(e)}); nothing planned or written, the pass goes on "
@@ -696,7 +696,7 @@ def _end(run, res: LibraryResult, lib: dict, today: str) -> LibraryResult:
     return res
 
 
-def _owned(run, http, lib: dict, today: str) -> list[OwnedGame]:
+def _owned(run, http, state, lib: dict, today: str, now: datetime) -> list[OwnedGame]:
     """The owned games: those today's pass read in its first run (kept in state.library["pass"]["owned"]), else
     from a Microsoft sign-in, the licences, orders and the Store catalog, kept there at once (`_keep_owned`): before
     any TA read, so a pass whose TA collection read waits (a held login, a spent budget, a failed read's back-off)
@@ -704,7 +704,11 @@ def _owned(run, http, lib: dict, today: str) -> list[OwnedGame]:
     to the scrubber the moment they exist; a working sign-in clears a recorded failed one, and closes the sign-in
     task (a later run of the pass retries a close that failed, without signing in). SignInNeeded passes through;
     any other failure is a _ReadFailed: nothing is planned from a partial read. Data that can't be classified is one
-    too, named by its exception type only: the message could quote a price or an order."""
+    too, named by its exception type only: the message could quote a price or an order.
+
+    A Microsoft read made here is recorded in the outbox (`outbox.MICROSOFT`): its per-product entries and their
+    accounting, or the stage and exception type it failed at. The owned games read back from the pass state record
+    nothing: that read was recorded when it was made."""
     stored = lib.get("pass")
     if isinstance(stored, dict) and stored.get("day") == today:
         games = _stored_games(stored.get("owned"))
@@ -721,18 +725,26 @@ def _owned(run, http, lib: dict, today: str) -> list[OwnedGame]:
         orders = fetch_orders(http, s)
         catalog = catalog_lookup(http, _product_ids(items, orders))
     except SignInNeeded:
+        outbox.read_failed(state, outbox.MICROSOFT, now.isoformat(), "sign-in", "SignInNeeded")
         raise
     except XboxError as e:
+        outbox.read_failed(state, outbox.MICROSOFT, now.isoformat(), "microsoft-read", type(e).__name__)
         raise _ReadFailed(f"library step: Microsoft read failed, nothing planned or written: {_err(e)}; "
                           "retried after 6 h") from None
     try:
         games = owned_games(items, orders, catalog)
+        entries, accounting = product_entries(items, orders, catalog)
     except Exception as e:  # noqa: BLE001 - malformed licences or orders
+        outbox.read_failed(state, outbox.MICROSOFT, now.isoformat(), "microsoft-read", "MalformedData")
         raise _ReadFailed(f"library step: Microsoft licences and orders could not be read ({type(e).__name__}), "
                           "nothing planned or written; retried after 6 h") from None
     run.say(f"library: Microsoft: {len(items)} licences, {len(orders)} orders, {len(catalog)} catalog products; "
             f"{len(games)} games owned")
     _keep_owned(lib, today, games)
+    outbox.read_ok(state, outbox.MICROSOFT, now.isoformat(), entries=entries, completeness={
+        "proof": "pagination",
+        "chains": [{"name": "licences", "exhausted": True}, {"name": "orders", "exhausted": True}],
+        "inputs": accounting["inputs"], "accounted": accounting["accounted"]})
     return games
 
 
@@ -806,15 +818,15 @@ def _lists(run, ta, lib: dict, now: datetime) -> tuple[set[int], set[int]]:
     return out[0], out[1]
 
 
-def _pass_rows(run, ta, lib: dict, today: str, now: datetime, cost: int) -> list[OwnedRow]:
+def _pass_rows(run, ta, state, lib: dict, today: str, now: datetime, cost: int) -> list[OwnedRow]:
     """The TA collection for today's pass. A day's pass reads it once, in its first run that gets to read it, never
     from the Deku collection step's cache, and keeps it in state.library["pass"] = {"day", "rows", "done", "owned"},
     where "done" lists the TA ids the pass has since written, found already written or changed, or failed to write:
     never planned again in the pass, and "owned" holds the owned games `_owned` kept there before the read. Its later
     runs reuse it; a new day's pass reads it again, and takes over the quiet stops ("quiet") of an earlier pass that
     didn't complete. Any failed read, an incomplete one included, is a _ReadFailed, so nothing is planned or written
-    from it. A read is admitted with `cost` requests: without room, or when TA requests are held back during it,
-    TAPaused (BudgetSpent) passes through instead.
+    from it, and is recorded as a failed read in the outbox (`outbox.TA`). A read is admitted with `cost` requests:
+    without room, or when TA requests are held back during it, TAPaused (BudgetSpent) passes through instead.
 
     A read made in this run is also handed to the Deku collection step, in memory: `run.library_read` = (`now`, the
     rows). The step takes it as its own read unless the library starts a TA write later in the run
@@ -836,6 +848,7 @@ def _pass_rows(run, ta, lib: dict, today: str, now: datetime, cost: int) -> list
     except TAPaused:
         raise
     except TAError as e:
+        outbox.read_failed(state, outbox.TA, now.isoformat(), "collection-read", "ReadFailed")
         raise _ReadFailed(f"library step: TrueAchievements collection read failed, no library writes this run: "
                           f"{_err(e)}; retried after 6 h") from None
     lib["pass"] = {"day": today, "rows": [asdict(r) for r in rows], "done": []}

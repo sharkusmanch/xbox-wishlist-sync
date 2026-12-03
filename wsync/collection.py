@@ -42,6 +42,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
+from . import outbox
 from .deku import DekuError, DekuItem, DekuNetworkError, DekuPartialOwn, DekuRateLimited, OwnedEntry
 from .errors import TAError
 from .match import base_title, norm, pick, strip_edition_noise
@@ -327,6 +328,7 @@ def _ta_rows(run, ta, state, now: datetime, res: "StepResult") -> list[OwnedRow]
     if handed is not None:
         fetched, rows = handed
         state.ta_collection = {"fetched": fetched.isoformat(), "rows": [asdict(r) for r in rows]}
+        outbox.read_ok(state, outbox.TA, state.ta_collection["fetched"])
         run.say(f"collection: TrueAchievements collection from this run's library read ({len(rows)} titles)")
         return rows
     cached = state.ta_collection or {}
@@ -370,9 +372,11 @@ def _ta_rows(run, ta, state, now: datetime, res: "StepResult") -> list[OwnedRow]
     except TAError as e:
         err = run.scrub(_err(e))
         state.ta_collection = {**cached, "last_attempt": now.isoformat(), "error": err}
+        outbox.read_failed(state, outbox.TA, state.ta_collection["last_attempt"], "collection-read", type(e).__name__)
         run.issue(_ta_failed(err))
         return None
     state.ta_collection = {"fetched": now.isoformat(), "rows": [asdict(r) for r in rows]}
+    outbox.read_ok(state, outbox.TA, state.ta_collection["fetched"])
     run.say(f"collection: read the TrueAchievements collection ({len(rows)} titles)")
     return rows
 

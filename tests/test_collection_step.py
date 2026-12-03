@@ -1150,6 +1150,7 @@ def test_collection_step_reuses_the_library_read_when_no_write(tmp_path, caplog)
     state = load_state(h.cfg.state)
     assert state.library["pass"]["day"] == "2026-11-01" and "last_pass" not in state.library  # the pass goes on
     assert state.ta_collection == {"fetched": read_at.isoformat(), "rows": [r.__dict__ for r in h.ta.owned_rows]}
+    assert state.outbox["xbox-ta"]["generation"] == read_at.isoformat()  # the hand-over records the library's read
     assert "collection: TrueAchievements collection from this run's library read (2 titles)" in messages(caplog)
     assert owns(h) == [("own", "alpha-quest", "digital", "xbox_series"),
                        ("own", "gamma-tale", "digital", "xbox_series")]
