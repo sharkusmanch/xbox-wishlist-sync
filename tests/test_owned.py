@@ -384,12 +384,48 @@ def test_a_malformed_record_is_not_accounted():
     assert acc["accounted"] == base["accounted"] and acc["dropped"] == base["dropped"]
 
 
-def test_untitled_product_uses_its_id_as_title():
+def test_untitled_product_is_sent_without_a_title_never_with_its_id():
     entries, _ = product_entries([_lic("UNT")], [], {"UNT": prod("UNT", "")})
-    assert entries[0]["title"] == "UNT" and entries[0]["fields"]["game_key"] == "UNT"
+    assert entries[0]["title"] == "" and entries[0]["fields"]["game_key"] == "UNT"
     entries, _ = product_entries([], [{"orderId": "O", "orderState": "Purchased", "orderLineItems": [
         {"productId": "UNT2", "productType": "Game", "totalAmount": 1}]}], {})
-    assert entries[0]["title"] == "UNT2"
+    assert entries[0]["title"] == "" and entries[0]["fields"]["game_key"] == "UNT2"
+
+
+def _delisted(line_title):
+    """A paid, licensed product the catalog no longer returns; its order line may carry the real title."""
+    items = [_lic("9DELISTED", orderId="O1")]
+    line = {"productId": "9DELISTED", "productType": "Game", "totalAmount": 30}
+    if line_title is not None:
+        line["title"] = line_title
+    orders = [{"orderId": "O1", "orderState": "Purchased", "orderLineItems": [line]}]
+    return items, orders, {}
+
+
+def test_a_licensed_product_without_a_catalog_entry_takes_its_order_lines_title():
+    entries, _ = product_entries(*_delisted("Echo Harbour"))
+    assert len(entries) == 1
+    assert entries[0]["title"] == "Echo Harbour" and entries[0]["fields"]["game_key"] == "echo harbour"
+    assert entries[0]["fields"]["evidence"] == "paid"
+
+
+def test_a_licensed_product_without_any_title_is_sent_without_one():
+    entries, _ = product_entries(*_delisted(None))
+    assert len(entries) == 1
+    assert entries[0]["title"] == "" and entries[0]["fields"]["game_key"] == "9DELISTED"
+
+
+def test_a_refunded_order_lines_title_is_not_used():
+    items, orders, catalog = _delisted("Echo Harbour")
+    orders[0]["orderLineItems"][0]["billingState"] = "Refunded"
+    entries, _ = product_entries(items, orders, catalog)
+    assert entries[0]["title"] == ""
+
+
+@pytest.mark.parametrize("line_title", ["Echo Harbour", None])
+def test_owned_games_is_unchanged_for_a_product_without_a_catalog_entry(line_title):
+    games = owned_games(*_delisted(line_title))
+    assert [(g.key, g.title, g.pids) for g in games] == [("9delisted", "9DELISTED", ("9DELISTED",))]
 
 
 @pytest.mark.parametrize("order", [{"orderState": "Purchased"}, {"orderState": "Purchased", "orderLineItems": None}])

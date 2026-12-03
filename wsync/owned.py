@@ -294,6 +294,12 @@ def product_entries(items, orders, catalog: dict[str, Product]) -> tuple[list[di
     paid: dict[str, float] = {}
     for (_, pid), amt in lines.items():
         paid[pid] = max(paid.get(pid, 0.0), amt)
+    line_titles: dict[str, str] = {}  # a kept order line's title: `summarize` skips it for licensed products
+    for o in clean_orders:
+        if o.get("orderState") == "Purchased":
+            for li in o["orderLineItems"]:
+                if li.get("productId") and _line_kept(li) and li.get("title"):
+                    line_titles.setdefault(li["productId"], li["title"])
 
     entries, fate = [], {}  # fate: product ID -> None (an entry) or the reason its records are dropped
     for r in summarize(clean_items, clean_orders, catalog):
@@ -308,12 +314,13 @@ def product_entries(items, orders, catalog: dict[str, Product]) -> tuple[list[di
             fate[pid] = None
             c = catalog.get(pid)
             when = latest.get(pid)
-            entries.append({"key": pid, "title": r["title"] or pid, "kind": "game", "fields": {
+            title = r["title"] or line_titles.get(pid) or ""  # never the product ID: the service reads it as a title
+            entries.append({"key": pid, "title": title, "kind": "game", "fields": {
                 "evidence": evidence(pid, licences.get(pid, []), lines, totals, paid.get(pid)),
                 "acquisition": acquisition(pid, licences.get(pid, []), lines, paid.get(pid), totals),
                 "platforms": sorted(c.platforms) if c else [], "gens": sorted(c.gen) if c else [],
                 "acquired": when.astimezone(timezone.utc).isoformat() if when else None,
-                "game_key": game_key(r["title"]) or pid}})
+                "game_key": game_key(title) or pid}})
 
     def settle(reason):
         nonlocal accounted
