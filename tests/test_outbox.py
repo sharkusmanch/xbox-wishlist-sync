@@ -252,3 +252,19 @@ def test_malformed_microsoft_data_is_a_failed_read_as_before(tmp_path, monkeypat
     assert state.library["failed"]["at"] == NOW.isoformat()
     assert outbox.slot(state, outbox.MICROSOFT)["failed"] == {"attempt_at": NOW.isoformat(),
                                                              "stage": "microsoft-read", "reason": "MalformedData"}
+
+
+def test_a_malformed_accounting_never_leaves_the_outbox_recording(tmp_path, caplog, monkeypatch):
+    caplog.set_level(logging.INFO)
+    base = library_only(tmp_path / "base")
+    base.xbox.own(pid(1), "Example Mending 01")
+    assert base.run() == 0
+    monkeypatch.setattr(wsync.library, "product_entries", lambda items, orders, catalog: ([], {}))
+    h = library_only(tmp_path / "bad")
+    h.xbox.own(pid(1), "Example Mending 01")
+    assert h.run() == 0
+    state = load_state(h.cfg.state)
+    assert state.library == load_state(base.cfg.state).library
+    assert outbox.slot(state, outbox.MICROSOFT)["failed"] == {"attempt_at": NOW.isoformat(),
+                                                             "stage": "microsoft-read", "reason": "EntriesFailed"}
+    assert any(r.levelno == logging.WARNING and "(KeyError)" in r.getMessage() for r in caplog.records)

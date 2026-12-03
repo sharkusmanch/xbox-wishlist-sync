@@ -755,15 +755,16 @@ def _record_entries(run, state, now: datetime, items: list, orders: list, catalo
     only its exception type."""
     try:
         entries, accounting = product_entries(items, orders, catalog)
+        completeness = {
+            "proof": "pagination",
+            "chains": [{"name": "licences", "exhausted": licences_exhausted}, {"name": "orders", "exhausted": True}],
+            "inputs": accounting["inputs"], "accounted": accounting["accounted"]}
     except Exception as e:  # noqa: BLE001 - the outbox never fails the step
         outbox.read_failed(state, outbox.MICROSOFT, now.isoformat(), "microsoft-read", "EntriesFailed")
         run.say(f"library: the Microsoft read's per-product entries could not be built ({type(e).__name__}); "
                 "not recorded for delivery", logging.WARNING)
         return
-    outbox.read_ok(state, outbox.MICROSOFT, now.isoformat(), entries=entries, completeness={
-        "proof": "pagination",
-        "chains": [{"name": "licences", "exhausted": licences_exhausted}, {"name": "orders", "exhausted": True}],
-        "inputs": accounting["inputs"], "accounted": accounting["accounted"]})
+    outbox.read_ok(state, outbox.MICROSOFT, now.isoformat(), entries=entries, completeness=completeness)
 
 
 def _keep_owned(lib: dict, today: str, games: list[OwnedGame]) -> None:
