@@ -308,6 +308,22 @@ def test_a_ta_generation_without_its_rows_is_not_sent(tmp_path, caplog):
     assert outbox.slot(load_state(h.cfg.state), outbox.TA)["pushed"] is None
 
 
+def test_a_bad_stored_ta_row_never_stops_the_microsoft_push(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    state = State(ta_collection={"fetched": NOW.isoformat(), "rows": [{"ta_id": 501, "title": "Example Mending 01"}]})
+    outbox.read_ok(state, outbox.TA, NOW.isoformat())  # the row has no platform, ownership or media
+    outbox.read_ok(state, outbox.MICROSOFT, NOW.isoformat(), entries=[{"key": pid(1), "title": "Example"}],
+                   completeness={"proof": "pagination", "inputs": 1, "accounted": 1})
+    h = push_only(tmp_path, state)
+    lib = wire(h)
+    assert h.run() == 0
+    assert [(m, u) for m, u, _, _ in lib.calls] == [("PUT", MS_SNAPSHOT)]
+    assert warnings(caplog) == ["push: xbox-ta: not processed (KeyError); left pending"]
+    saved = load_state(h.cfg.state)
+    assert outbox.slot(saved, outbox.MICROSOFT)["pushed"] == NOW.isoformat()
+    assert outbox.slot(saved, outbox.TA) == outbox.slot(state, outbox.TA)  # left as it was
+
+
 def test_a_network_failure_stops_the_step_for_the_run(tmp_path, caplog):
     caplog.set_level(logging.INFO)
     h = full(tmp_path)

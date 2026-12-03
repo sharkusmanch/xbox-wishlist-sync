@@ -46,9 +46,10 @@ class PushResult:
 def run_push_step(run, http, state, cfg, now: datetime) -> PushResult:
     """Deliver each source's pending snapshot and failure report through `http` to `cfg.game_library_url` (a
     trailing slash tolerated), marking the outbox as the service answers. `now` is the run's time: a snapshot's and
-    a failure's times are the outbox's own, never it. A network error (XboxError from the transport) is a warning;
-    anything else propagates to the caller's wrapper. No request starts past the write deadline, and the first
-    network failure ends the step: each a single warning, the rest left pending for the next run."""
+    a failure's times are the outbox's own, never it. A network error (XboxError from the transport) is a warning.
+    Any other exception while handling a source is one warning naming the source and the exception's class; that
+    source's slot stays as it is and the next source is still handled. No request starts past the write deadline,
+    and the first network failure ends the step: each a single warning, the rest left pending for the next run."""
     res = PushResult()
     base = cfg.game_library_url.rstrip("/")
     headers = {"Authorization": f"Bearer {cfg.game_library_token}"}
@@ -61,6 +62,8 @@ def run_push_step(run, http, state, cfg, now: datetime) -> PushResult:
             _failure(run, http, s, source, f"{base}/v1/sources/{source}/attempts", headers, res)
         except _Stop:
             break
+        except Exception as e:  # noqa: BLE001 - one source's bad data never stops the next source
+            _warn(run, res, f"push: {source}: not processed ({type(e).__name__}); left pending")
     return res
 
 
