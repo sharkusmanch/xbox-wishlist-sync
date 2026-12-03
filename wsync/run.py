@@ -62,7 +62,7 @@ from wsync.meter import TAMeter
 from wsync.match import Match, base_title, norm, pick, strip_edition_noise
 from wsync.overrides import SKIP, OverridesError, load_collection_overrides, load_library_overrides, load_overrides
 from wsync.plan import XBOX_PLATFORMS, Entry, ListPlan, Plan, Problem, build_plan, is_transient, transient
-from wsync.push import run_push_step
+from wsync.push import PUSH_TIMEOUT, run_push_step
 from wsync.state import State, load_state, save_state
 from wsync.ta import AlreadyListed
 from wsync.ta import AuthError as TAAuthError
@@ -467,7 +467,7 @@ class Deps:
     sleep: Callable[[float], None] = time.sleep  # the collection step's pacing, and the TA meter's
     rand: Callable[[], float] = random.random  # the TA meter's jitter
     make_xbox_http: Callable[[], Http] = UrllibHttp  # the library step's Microsoft transport
-    make_gamelib_http: Callable[[], Http] = UrllibHttp  # the push step's game library transport
+    make_gamelib_http: Callable[[], Http] = lambda: UrllibHttp(PUSH_TIMEOUT)  # the push step's game library transport
 
 
 # --------------------------------------------------------------------------- title helpers

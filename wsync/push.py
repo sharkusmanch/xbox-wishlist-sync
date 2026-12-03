@@ -10,6 +10,10 @@ Per source (`outbox.TA`, then `outbox.MICROSOFT`):
   2. a failure report, when the slot holds a failed read not yet reported (`reported`) that is later than the
      generation: POST .../attempts.
 
+The step is bounded in time: no request starts past the run's write deadline, the first network failure (the
+service not answering) ends the step for the run, and its transport waits at most PUSH_TIMEOUT seconds a request.
+What is left stays pending in the outbox.
+
 Log lines start with "push:" and name at most the source, the service's error code and the HTTP status: never the
 token, the service's address or a response body."""
 
@@ -23,9 +27,14 @@ from datetime import datetime
 from . import outbox
 from .xbox import XboxError
 
+PUSH_TIMEOUT = 10  # seconds a request to the game library may take: the step runs last, near the deadline
 SETTLED = frozenset({"older_generation", "stale_success", "generation_conflict"})  # the service has this or newer
 HELD = frozenset({"held_empty", "held_shrink"})  # the service holds it until it is forced: offered again
 _CODE = re.compile(r"[a-z_]{1,40}")  # an error code worth naming in a log line; anything else is left out
+
+
+class _Stop(Exception):
+    """The step stops for this run (past the write deadline, or a network failure); its warning is already logged."""
 
 
 @dataclass
@@ -37,8 +46,9 @@ class PushResult:
 def run_push_step(run, http, state, cfg, now: datetime) -> PushResult:
     """Deliver each source's pending snapshot and failure report through `http` to `cfg.game_library_url` (a
     trailing slash tolerated), marking the outbox as the service answers. `now` is the run's time: a snapshot's and
-    a failure's times are the outbox's own, never it. Network errors (XboxError from the transport) are warnings;
-    anything else propagates to the caller's wrapper."""
+    a failure's times are the outbox's own, never it. A network error (XboxError from the transport) is a warning;
+    anything else propagates to the caller's wrapper. No request starts past the write deadline, and the first
+    network failure ends the step: each a single warning, the rest left pending for the next run."""
     res = PushResult()
     base = cfg.game_library_url.rstrip("/")
     headers = {"Authorization": f"Bearer {cfg.game_library_token}"}
@@ -46,14 +56,32 @@ def run_push_step(run, http, state, cfg, now: datetime) -> PushResult:
         s = state.outbox.get(source)
         if not isinstance(s, dict):
             continue
-        _snapshot(run, http, state, s, source, f"{base}/v1/sources/{source}/snapshot", headers, res)
-        _failure(run, http, s, source, f"{base}/v1/sources/{source}/attempts", headers, res)
+        try:
+            _snapshot(run, http, state, s, source, f"{base}/v1/sources/{source}/snapshot", headers, res)
+            _failure(run, http, s, source, f"{base}/v1/sources/{source}/attempts", headers, res)
+        except _Stop:
+            break
     return res
 
 
 def _warn(run, res: PushResult, msg: str) -> None:
     res.warnings.append(msg)
     run.say(msg, logging.WARNING)
+
+
+def _send(run, http, res: PushResult, source: str, what: str, method: str, url: str, body: dict,
+          headers: dict) -> tuple[int, dict]:
+    """One request to the service, unless the run is past its write deadline; a network failure stops the step."""
+    if run.past_deadline():
+        _warn(run, res, f"push: stopped before the {source} {what}, past the write deadline; the rest waits for the "
+                        "next run")
+        raise _Stop
+    try:
+        return http.request(method, url, json_body=body, headers=headers)
+    except XboxError as e:
+        _warn(run, res, f"push: {source}: {what} not delivered ({type(e).__name__}); the step stops for this run, "
+                        "the rest waits for the next run")
+        raise _Stop from None
 
 
 def _code(answer) -> str | None:
@@ -93,11 +121,7 @@ def _snapshot(run, http, state, s: dict, source: str, url: str, headers: dict, r
             _warn(run, res, f"push: {source}: the pending generation has no entries; snapshot not sent")
             return
     body = {"generation": generation, "attempt_at": generation, "completeness": completeness, "entries": entries}
-    try:
-        status, answer = http.request("PUT", url, json_body=body, headers=headers)
-    except XboxError as e:
-        _warn(run, res, f"push: {source}: snapshot not delivered ({type(e).__name__}); offered again next run")
-        return
+    status, answer = _send(run, http, res, source, "snapshot", "PUT", url, body, headers)
     code = _code(answer)
     if status == 200:
         _delivered(s, generation)
@@ -131,11 +155,7 @@ def _failure(run, http, s: dict, source: str, url: str, headers: dict, res: Push
         return
     body = {"attempt_at": attempt_at, "outcome": "failed", "stage": failed.get("stage"),
             "reason": failed.get("reason")}
-    try:
-        status, answer = http.request("POST", url, json_body=body, headers=headers)
-    except XboxError as e:
-        _warn(run, res, f"push: {source}: failed read not reported ({type(e).__name__}); reported next run")
-        return
+    status, answer = _send(run, http, res, source, "failure report", "POST", url, body, headers)
     if status != 200:
         _warn(run, res, f"push: {source}: failed read report refused ({_refused(status, _code(answer))}); "
                         "reported next run")

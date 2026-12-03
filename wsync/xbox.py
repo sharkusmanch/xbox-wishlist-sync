@@ -70,8 +70,9 @@ class UrllibHttp:
     maintenance page, a truncated body) must never read as an answer without data. An error status's body is {}
     when it isn't a JSON object: the caller names the status."""
 
-    def __init__(self):
+    def __init__(self, timeout: float = TIMEOUT):
         self._opener = urllib.request.build_opener(_NoRedirect)
+        self.timeout = timeout  # seconds a request may take
 
     def request(self, method, url, *, form=None, json_body=None, headers=None):
         hdrs = {"User-Agent": UA, "Accept": "application/json"}
@@ -87,7 +88,7 @@ class UrllibHttp:
         try:
             req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
             try:
-                with self._opener.open(req, timeout=TIMEOUT) as resp:
+                with self._opener.open(req, timeout=self.timeout) as resp:
                     status, raw = resp.status, resp.read()
             except urllib.error.HTTPError as e:
                 status, raw = e.code, e.read()

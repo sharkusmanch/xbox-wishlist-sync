@@ -10,10 +10,12 @@ from test_collection_step import only_collection, row
 from test_library_step import issue_notes, library_only, pid
 from test_run import NOW, FakeDeku, FakeTA, Harness
 from wsync import outbox
-from wsync.run import config_from
+from wsync import xbox
+from wsync.push import PUSH_TIMEOUT
+from wsync.run import Deps, config_from
 from wsync.state import State, load_state, save_state
 from wsync.ta import IncompleteRead
-from wsync.xbox import XboxError
+from wsync.xbox import UrllibHttp, XboxError
 
 URL, TOKEN = "https://library.example", "sekret-token"
 H, DAY = timedelta(hours=1), timedelta(days=1)
@@ -172,8 +174,7 @@ def test_a_held_generation_warns_and_is_offered_again(tmp_path, caplog, code):
     assert outbox.slot(load_state(h.cfg.state), outbox.TA)["pushed"] == NOW.isoformat()
 
 
-@pytest.mark.parametrize("answer", [(422, {"error": "invalid"}), (401, {}), (404, {}), (500, {}),
-                                    XboxError("network error: URLError")])
+@pytest.mark.parametrize("answer", [(422, {"error": "invalid"}), (401, {}), (404, {}), (500, {})])
 def test_an_invalid_or_rejected_push_never_fails_the_run(tmp_path, caplog, answer):
     caplog.set_level(logging.INFO)
     h = full(tmp_path)
@@ -305,3 +306,62 @@ def test_a_ta_generation_without_its_rows_is_not_sent(tmp_path, caplog):
     assert lib.calls == []
     assert any("xbox-ta" in w for w in warnings(caplog))
     assert outbox.slot(load_state(h.cfg.state), outbox.TA)["pushed"] is None
+
+
+def test_a_network_failure_stops_the_step_for_the_run(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    h = full(tmp_path)
+    h.xbox.fail["collections"] = 500  # a failed Microsoft read: a failure report pending too
+    lib = wire(h, XboxError("network error: URLError"))
+    assert h.run() == 1  # the failed Microsoft read is the library step's issue, as before
+    assert issue_notes(h) and not any("push" in b for _, b in issue_notes(h))
+    assert len(lib.calls) == 1  # TA's snapshot; neither the Microsoft report nor anything else
+    assert len(warnings(caplog)) == 1
+    state = load_state(h.cfg.state)
+    assert outbox.slot(state, outbox.TA)["pushed"] is None and outbox.slot(state, outbox.MICROSOFT)["reported"] is None
+    first = lib.calls[0][2]
+    h.now = NOW + H
+    h.run()
+    assert [(m, u) for m, u, _, _ in lib.calls[1:]] == [("PUT", TA_SNAPSHOT), ("POST", MS_ATTEMPTS)]
+    assert (lib.calls[1][2]["generation"], lib.calls[1][2]["attempt_at"]) == (first["generation"], first["attempt_at"])
+    assert lib.calls[2][2]["attempt_at"] == NOW.isoformat()
+
+
+def test_a_network_failure_alone_never_fails_the_run(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    h = full(tmp_path)
+    lib = wire(h, XboxError("network error: URLError"))
+    assert h.run() == 0
+    assert issue_notes(h) == [] and len(warnings(caplog)) == 1 and len(lib.calls) == 1
+
+
+def test_the_write_deadline_passing_between_requests_stops_the_step(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    h = full(tmp_path, write_deadline=100.0)
+    lib = wire(h)
+    answer = lib.request
+
+    def slow(*a, **kw):
+        h.clock += 200
+        return answer(*a, **kw)
+
+    lib.request = slow
+    assert h.run() == 0
+    assert [u for _, u, _, _ in lib.calls] == [TA_SNAPSHOT]
+    assert any("write deadline" in w for w in warnings(caplog))
+    state = load_state(h.cfg.state)
+    assert outbox.slot(state, outbox.TA)["pushed"] == NOW.isoformat()
+    assert outbox.slot(state, outbox.MICROSOFT)["pushed"] is None
+    lib.request = answer
+    h.clock = 0.0
+    h.now = NOW + H
+    assert h.run() == 0
+    assert [u for _, u, _, _ in lib.calls] == [TA_SNAPSHOT, MS_SNAPSHOT]
+    assert outbox.slot(load_state(h.cfg.state), outbox.MICROSOFT)["pushed"] == NOW.isoformat()
+
+
+def test_the_push_transport_waits_ten_seconds_and_others_as_before():
+    http = Deps().make_gamelib_http()
+    assert isinstance(http, UrllibHttp) and http.timeout == PUSH_TIMEOUT == 10
+    assert UrllibHttp().timeout == xbox.TIMEOUT == 60
+    assert Deps().make_xbox_http().timeout == 60
