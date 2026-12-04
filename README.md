@@ -75,6 +75,7 @@ report.
 | `WSYNC_TA_DAILY_BUDGET` | The most TA requests a UTC day, across its runs, clearances included (default 300); counted in the state file |
 | `WSYNC_TA_BUDGET_WISHLIST`, `WSYNC_TA_BUDGET_LIBRARY`, `WSYNC_TA_BUDGET_COLLECTION`, `WSYNC_TA_BUDGET_OTHER` | Each step's share of that day (defaults 80, 160, 60, 20); the wishlist share also covers the Disc to Digital lists. A step without room for its next unit of TA work stops quietly (a warning: no issue, no back-off, its problem tasks left as they are); while the wishlist share or the ceiling is spent, one Vikunja task a UTC day, "TrueAchievements request budget spent", says so (it closes at the first run of a later day with room). A share or ceiling of 0 turns those requests off: they are refused quietly and never reported as spent (no task) |
 | `GAME_LIBRARY_URL`, `GAME_LIBRARY_TOKEN` | The game library service's base URL (e.g. `https://library.example`) and its ingest token for the `xbox-ta` and `xbox-microsoft` sources. The push step is off until both are set (one warning a run while only one is) |
+| `GAME_LIBRARY_PUSH_TA` | Set to false to publish only Microsoft Store snapshots and failures. Defaults to true. |
 | `COLLECTION_360_DRY_RUN` | Xbox 360 games in the collection step: `true` (default) lists them in their own review task; `false` adds them. A dry collection step is always dry here too |
 
 The **push step** runs last in every run that runs the library or the collection step: it sends

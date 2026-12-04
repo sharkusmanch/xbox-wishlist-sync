@@ -148,6 +148,7 @@ class Config:
     ta_budget_collection: int = 60  # WSYNC_TA_BUDGET_COLLECTION: the collection step's share
     ta_budget_other: int = 20  # WSYNC_TA_BUDGET_OTHER: requests made outside any step
     push: bool = True  # run the push step (off with --only deku|ta); it is off anyway until both settings below are set
+    game_library_push_ta: bool = True  # GAME_LIBRARY_PUSH_TA: include TA reads in the library push
     game_library_url: str | None = None  # GAME_LIBRARY_URL: the game library service's base URL
     game_library_token: str | None = field(default=None, repr=False)  # GAME_LIBRARY_TOKEN: its ingest token
 
@@ -299,6 +300,7 @@ def config_from(argv: list[str], env) -> Config:
         ta_budget_collection=_count_env(env, "WSYNC_TA_BUDGET_COLLECTION", Config.ta_budget_collection),
         ta_budget_other=_count_env(env, "WSYNC_TA_BUDGET_OTHER", Config.ta_budget_other),
         push=a.only not in LISTS,
+        game_library_push_ta=(env.get("GAME_LIBRARY_PUSH_TA") or "true").strip().lower() not in _FALSE,
         game_library_url=(env.get("GAME_LIBRARY_URL") or "").strip() or None,
         game_library_token=(env.get("GAME_LIBRARY_TOKEN") or "").strip() or None,
     )

@@ -53,7 +53,8 @@ def run_push_step(run, http, state, cfg, now: datetime) -> PushResult:
     res = PushResult()
     base = cfg.game_library_url.rstrip("/")
     headers = {"Authorization": f"Bearer {cfg.game_library_token}"}
-    for source in (outbox.TA, outbox.MICROSOFT):
+    sources = (outbox.TA, outbox.MICROSOFT) if cfg.game_library_push_ta else (outbox.MICROSOFT,)
+    for source in sources:
         s = state.outbox.get(source)
         if not isinstance(s, dict):
             continue

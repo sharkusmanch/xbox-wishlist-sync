@@ -381,3 +381,18 @@ def test_the_push_transport_waits_ten_seconds_and_others_as_before():
     assert isinstance(http, UrllibHttp) and http.timeout == PUSH_TIMEOUT == 10
     assert UrllibHttp().timeout == xbox.TIMEOUT == 60
     assert Deps().make_xbox_http().timeout == 60
+
+
+def test_microsoft_only_push_skips_the_pending_trueachievements_snapshot_and_failure(tmp_path):
+    state = State()
+    generation = NOW.isoformat()
+    for source in (outbox.TA, outbox.MICROSOFT):
+        outbox.read_ok(state, source, generation, entries=[], completeness={"proof": "count", "expected": 0})
+    outbox.read_failed(state, outbox.TA, (NOW + H).isoformat(), "collection-read", "Unreachable")
+    h = push_only(tmp_path, state)
+    h.cfg.game_library_push_ta = config_from([], {"GAME_LIBRARY_PUSH_TA": "false"}).game_library_push_ta
+    lib = wire(h)
+
+    assert h.run() == 0
+    assert [(method, url) for method, url, _, _ in lib.calls] == [("PUT", MS_SNAPSHOT)]
+    assert load_state(h.cfg.state).outbox[outbox.TA] == state.outbox[outbox.TA]
