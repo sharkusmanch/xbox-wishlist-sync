@@ -53,6 +53,7 @@ from urllib.parse import quote, quote_plus
 
 from wsync import d2d, report
 from wsync.collection import run_collection_step
+from wsync.gamelib_collection import read_collection
 from wsync.deku import AuthError as DekuAuthError
 from wsync.deku import DekuClient, DekuItem
 from wsync.feed import FeedError, XboxItem, check_count, is_dlc, load_feed
@@ -152,6 +153,9 @@ class Config:
     game_library_url: str | None = None  # GAME_LIBRARY_URL: the game library service's base URL
     game_library_token: str | None = field(default=None, repr=False)  # GAME_LIBRARY_TOKEN: its ingest token
 
+    collection_source: str = "trueachievements"
+    game_library_read_token: str | None = field(default=None, repr=False)
+
     @property
     def state_dir(self) -> Path:
         return Path(self.state).parent
@@ -161,7 +165,7 @@ class Config:
         out: set[str] = set()
         for value in (self.deku_email, self.deku_password, self.deku_wishlist_id, self.ta_gamertag,
                       self.ta_password, self.vikunja_token, self.apprise_url, self.xbox_refresh_token,
-                      self.game_library_token or ""):
+                      self.game_library_token or "", self.game_library_read_token or ""):
             out |= secret_forms(value)
         return sorted(out, key=len, reverse=True)
 
@@ -170,9 +174,10 @@ class Config:
         if "deku" in self.lists or self.collection:
             need += [("DEKU_EMAIL", self.deku_email), ("DEKU_PASSWORD", self.deku_password),
                      ("DEKU_WISHLIST_ID", self.deku_wishlist_id)]
-        if "ta" in self.lists or self.collection or self.library:
+        if "ta" in self.lists or (self.collection and self.collection_source == "trueachievements") or self.library:
             need += [("TA_GAMERTAG", self.ta_gamertag), ("TA_PASSWORD", self.ta_password)]
-        need.append(("FLARESOLVERR_URL", self.flaresolverr_url))
+        if self.lists or self.library or (self.collection and self.collection_source == "trueachievements"):
+            need.append(("FLARESOLVERR_URL", self.flaresolverr_url))
         if self.report:
             need += [("VIKUNJA_URL", self.vikunja_url), ("VIKUNJA_TOKEN", self.vikunja_token),
                      ("APPRISE_URL", self.apprise_url)]
@@ -279,6 +284,8 @@ def config_from(argv: list[str], env) -> Config:
         lists=() if a.only in (COLLECTION, LIBRARY, PUSH) else (a.only,) if a.only else LISTS,
         collection=a.only in (None, COLLECTION),
         collection_dry_run=collection_dry,
+        collection_source=(env.get("COLLECTION_SOURCE") or "trueachievements").strip().lower(),
+        game_library_read_token=(env.get("GAME_LIBRARY_READ_TOKEN") or "").strip() or None,
         collection_360_dry_run=collection_360_dry,
         report=not a.no_report,
         accept_feed_count=accept,
@@ -1009,13 +1016,21 @@ class _Run:
             self.issue(f"Deku collection step skipped: collection overrides rejected: {e}")
             return
         try:
+            if cfg.collection_source not in ("trueachievements", "game-library"):
+                self.issue("Deku collection step: unknown COLLECTION_SOURCE")
+                return
+            ta = None
+            rows = None
+            if cfg.collection_source == "game-library":
+                rows = read_collection(self.deps.make_gamelib_http(), cfg.game_library_url, cfg.game_library_read_token)
+            else:
+                ta = self.ta_client or self._make_ta()
             deku = self._clients.get("deku") or self.deps.make_deku(cfg)
-            ta = self.ta_client or self._make_ta()
         except Exception as e:  # noqa: BLE001
-            self.issue(f"Deku collection step: client setup failed ({type(e).__name__})")
+            self.issue(f"Deku collection step: {cfg.collection_source} input or client setup failed ({type(e).__name__})")
             return
         try:
-            run_collection_step(self, deku, ta, self.state, overrides, self.deps.now())
+            run_collection_step(self, deku, ta, self.state, overrides, self.deps.now(), rows=rows)
         except Exception as e:  # noqa: BLE001 - never let the step take the run down
             self.issue(f"Deku collection step aborted by an unexpected error: {_err(e)}")
         try:

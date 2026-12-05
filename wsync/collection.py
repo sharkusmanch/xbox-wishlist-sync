@@ -45,6 +45,7 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 from . import outbox
 from .deku import DekuError, DekuItem, DekuNetworkError, DekuPartialOwn, DekuRateLimited, OwnedEntry
 from .errors import TAError
+from .gamelib_collection import LibraryRow
 from .match import base_title, norm, pick, strip_edition_noise
 from .overrides import SKIP
 from .ta import TAPaused
@@ -150,7 +151,7 @@ def _titled(rep: OwnedRow, norms: set[str], bases: set[str]) -> bool:
     An Xbox 360 game needs its exact title: by base title, "Foo" on Xbox 360 would count as owned through
     an entry for "Foo Definitive Edition"."""
     title = match_title(rep)
-    if rep.platform == X360:
+    if rep.platform == X360 or isinstance(rep, LibraryRow):
         return norm(title) in norms
     titles = norms | bases
     return norm(title) in titles or base_title(title) in titles
@@ -202,7 +203,9 @@ def plan_collection(
     groups: dict[str, list[OwnedRow]] = {}
     groups_360: dict[str, list[OwnedRow]] = {}
     for r in candidates:
-        if r.platform == X360:
+        if isinstance(r, LibraryRow):
+            groups[f"library:{r.ta_id}"] = [r]
+        elif r.platform == X360:
             groups_360.setdefault(base_title(match_title(r)), []).append(r)
         else:
             groups.setdefault(base_title(r.title), []).append(r)
@@ -469,6 +472,12 @@ class _Step:
         self.run.say(f"collection: {row.title} [{platform}] -> {text}"
                      + (f" ({slug})" if slug else "") + (f": {reason}" if reason else ""))
 
+    @staticmethod
+    def _title_matches(row, item):
+        if isinstance(row, LibraryRow):
+            return norm(match_title(row)) == norm(item.title)
+        return pick(match_title(row), [(item.title, item.slug)]).status == "matched"
+
     def lookup(self, row: OwnedRow) -> None:
         cached = self.state.collection.get(str(row.ta_id)) or {}
         self.override = None
@@ -486,28 +495,41 @@ class _Step:
         it = None
         if slug:
             it = self._item(slug)
-            if how == "cached" and pick(match_title(row), [(it.title, it.slug)]).status != "matched":
+            if how == "cached" and not self._title_matches(row, it):
                 self.run.say(f"collection: cached match for {row.title} ({slug}) no longer matches; searching again")
                 it = None
         if it is None:
             title = match_title(row)
             results = self.deku.search(_query(title))
             bare = strip_edition_noise(title)
-            if not _has_exact(title, results) and norm(bare) != norm(title):
+            if not isinstance(row, LibraryRow) and not _has_exact(title, results) and norm(bare) != norm(title):
                 seen = {s for _, s in results}
                 results += [(t, s) for t, s in self.deku.search(_query(bare)) if s not in seen]
+            if isinstance(row, LibraryRow):
+                results = [(name, slug) for name, slug in results if norm(name) == norm(title)]
             m = pick(title, results)
             if m.status != "matched":
                 why = (f"{len(m.candidates)} candidates, none confident" if m.candidates else "not found")
                 return self._record(row, NONE, None, why)
             it = self._item(m.target)
-            if pick(title, [(it.title, it.slug)]).status != "matched":
+            if not self._title_matches(row, it):
                 return self._record(row, NONE, None, f"item page title {it.title!r} differs")
         if it.slug in self.state.collection_unconfirmed:
             # An earlier add on this very item is unconfirmed (whatever row, override or redirect led
             # here): only the page just read can settle it; own() is never called on it.
             return self._recheck(row, it)
-        target = choose_platform(row.platform, it.offered)
+        fmt = deku_format(row.media)
+        if isinstance(row, LibraryRow) and row.platform != X360:
+            target = None
+            for platform, media in row.licensed:
+                if self.override and platform != row.platform:
+                    continue
+                if platform in TARGET and TARGET[platform] in it.offered:
+                    target = TARGET[platform]
+                    fmt = deku_format(media)
+                    break
+        else:
+            target = choose_platform(row.platform, it.offered)
         if target is None:
             return self._record(row, NONE, None, f"{it.slug} is not listed for any Xbox platform")
         if row.platform == X360 and not self.override and not confirms_360(row.released, it.released):
@@ -515,7 +537,6 @@ class _Step:
                                                  f"the Xbox 360 game ({row.released})")
         if any(o.platform is None or o.platform in _XBOX for o in it.owned):
             return self._record(row, MATCHED, it.slug)
-        fmt = deku_format(row.media)
         if self.dry or (row.platform == X360 and self.run.collection_360_dry):
             return self._record(row, FOUND, it.slug, format=fmt, platform=target)
         if self.run.past_deadline():
@@ -584,7 +605,33 @@ class _Step:
                     "another item; collection step stopped")
 
 
-def run_collection_step(run, deku, ta, state, overrides: dict[int, dict], now: datetime) -> StepResult:
+def _library_overrides(rows, overrides, cache):
+    """Carry forward explicit overrides and write-ahead guards from known TA identities."""
+    result = dict(overrides)
+    names = {}
+    for row in rows:
+        names.setdefault(norm(match_title(row)), set()).add(row.ta_id)
+    for row in rows:
+        keys = (row.ta_id, *row.legacy_ids)
+        slugs = {overrides[key]["deku"] for key in keys if key in overrides}
+        for key in row.legacy_ids:
+            old = cache.get(str(key), {})
+            if old.get("status") in UNSETTLED:
+                current = cache.get(str(row.ta_id), {})
+                if not current or current.get("checked", "") < old.get("checked", ""):
+                    cache[str(row.ta_id)] = dict(old)
+                break
+            if str(row.ta_id) not in cache and old.get("title") == row.title:
+                cache[str(row.ta_id)] = dict(old)
+        if SKIP in slugs or len(slugs) > 1 or (not slugs and len(names[norm(match_title(row))]) > 1):
+            result[row.ta_id] = {"deku": SKIP}
+        elif slugs:
+            result[row.ta_id] = {"deku": slugs.pop()}
+    return result
+
+
+def run_collection_step(run, deku, ta, state, overrides: dict[int, dict], now: datetime, *,
+                        rows: list[LibraryRow] | None = None) -> StepResult:
     """One run of the collection step. `run` is the wishlist run (`wsync.run._Run`): its `say`, `issue`,
     `scrub`, `notify`, `sleep`, `past_deadline()`, `write_time_left()`, `ta_admit(n)` (room for n more
     TA requests today), `checkpoint()` (save the state now), `collection_dry`, `reporter`, and the
@@ -596,8 +643,15 @@ def run_collection_step(run, deku, ta, state, overrides: dict[int, dict], now: d
     """
     dry = run.collection_dry
     res = StepResult(dry_run=dry)
-    rows = _ta_rows(run, ta, state, now, res)
+    source = "Game Library" if rows is not None else "TrueAchievements"
     if rows is None:
+        rows = _ta_rows(run, ta, state, now, res)
+        if rows is None:
+            return res
+    else:
+        overrides = _library_overrides(rows, overrides, state.collection)
+    if run.past_deadline():
+        res.stopped = "write deadline"
         return res
     paced = deku.paced(PACE)
     try:
@@ -617,7 +671,7 @@ def run_collection_step(run, deku, ta, state, overrides: dict[int, dict], now: d
     res.plan = plan
     owned = sum(r.ownership == "Owned" for r in rows)
     mode = "DRY RUN" if dry else "APPLY, Xbox 360 games DRY RUN" if run.collection_360_dry else "APPLY"
-    run.say(f"collection: {mode}; TrueAchievements {len(rows)} titles, {owned} owned; "
+    run.say(f"collection: {mode}; {source} {len(rows)} titles, {owned} owned; "
             f"Deku collection {len(entries)} entries; already {len(plan.already)}, skipped platform "
             f"{len(plan.skipped_platform)}, skipped by override {len(plan.skipped_override)}, cooling "
             f"{len(plan.cooling)}, duplicates {len(plan.duplicates)}, Xbox 360 games without a release date "
@@ -657,7 +711,7 @@ def run_collection_step(run, deku, ta, state, overrides: dict[int, dict], now: d
             break
     done = ", ".join(f"{k} {v}" for k, v in sorted(res.outcomes.items())) or "none"
     run.say(f"collection: this run: {done}" + (f"; stopped: {res.stopped}" if res.stopped else ""))
-    _report(run, res, rows, plan, state)
+    _report(run, res, rows, plan, state, source)
     return res
 
 
@@ -694,15 +748,19 @@ def review_signature(rows: list[OwnedRow], plan: CollectionPlan, cache: dict[str
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def _override_id(key):
+    return f"game:{-key}" if key < 0 else f"TA {key}"
+
+
 def review_body(rows: list[OwnedRow], plan: CollectionPlan, cache: dict[str, dict],
-                unconfirmed: dict[str, dict]) -> tuple[str, dict[str, int]]:
+                unconfirmed: dict[str, dict], source="TrueAchievements") -> tuple[str, dict[str, int]]:
     """The dry-run review text (deterministic: a re-run with nothing new gives the same text) and its counts.
     `unconfirmed` is `State.collection_unconfirmed`: the "Check by hand" list, one line per item."""
     would, unmatched, check, already, waiting = _review_lists(rows, plan, cache, unconfirmed)
     counts = {"would_add": len(would), "already": already, "unmatched": len(unmatched), "waiting": waiting,
               "check": len(check)}
     lines = [
-        "Dry run: nothing has been added to the Deku Deals collection. Source: TrueAchievements games "
+        f"Dry run: nothing has been added to the Deku Deals collection. Source: {source} games "
         "marked Owned on Xbox Series X|S or Xbox One.",
         f"Summary: would add {len(would)}; already in the collection {already}; unmatched {len(unmatched)}; "
         f"waiting for a lookup {waiting}",
@@ -712,15 +770,15 @@ def review_body(rows: list[OwnedRow], plan: CollectionPlan, cache: dict[str, dic
     lines.append(f"## Unmatched ({len(unmatched)})")
     if unmatched:
         lines.append("No confident Deku Deals match (or not listed for any Xbox platform); retried 7 days after "
-                     "each try. Fix one with a `collection` override keyed by its TrueAchievements game id.")
-    lines += [f"- {t} (TA {i})" for t, i in sorted(unmatched)]
+                     "each try. Fix one with a `collection` override keyed by the displayed id (TA ids use just the number).")
+    lines += [f"- {t} ({_override_id(i)})" for t, i in sorted(unmatched)]
     if check:
         lines.append(f"## Check by hand ({len(check)})")
         lines.append("An earlier add may have left an entry; these are never added again automatically.")
         lines += [f"- {t} (`{s}`)" for t, s in sorted(check)]
     lines += [
         "## Counts",
-        f"- Owned on TrueAchievements: {sum(r.ownership == 'Owned' for r in rows)}",
+        f"- Owned on {source}: {sum(r.ownership == 'Owned' for r in rows)}",
         f"- Already in the Deku collection: {already}",
         f"- Skipped, platform not synced (Windows, mobile, Switch): {len(plan.skipped_platform)}",
         f"- Skipped by override: {len(plan.skipped_override)}",
@@ -765,14 +823,14 @@ def review_360_signature(rows: list[OwnedRow], plan: CollectionPlan, cache: dict
 
 
 def review_360_body(rows: list[OwnedRow], plan: CollectionPlan,
-                    cache: dict[str, dict]) -> tuple[str, dict[str, int]]:
+                    cache: dict[str, dict], source="TrueAchievements") -> tuple[str, dict[str, int]]:
     """The Xbox 360 dry run's review text (deterministic) and its counts."""
     would, unmatched, already, waiting, undated = _review_360_lists(rows, plan, cache)
     counts = {"would_add": len(would), "unmatched": len(unmatched), "waiting": waiting + undated}
     is_360 = [r for r in rows if r.platform == X360]
     lines = [
         "Xbox 360 dry run (COLLECTION_360_DRY_RUN): no Xbox 360 game has been added to the Deku Deals "
-        "collection. Source: TrueAchievements Xbox 360 games marked Owned or Games with Gold. Deku Deals lists "
+        f"collection. Source: {source} Xbox 360 ownership. Deku Deals lists "
         "backward compatible 360 games as Xbox One items; a match needs the exact title and a Deku Xbox release "
         f"date that shows it is the 360 game (both before the Xbox One launch, {XBOX_ONE_LAUNCH.isoformat()}, "
         f"or within {DATE_WINDOW.days} days of each other).",
@@ -784,30 +842,30 @@ def review_360_body(rows: list[OwnedRow], plan: CollectionPlan,
     lines.append(f"## Unmatched ({len(unmatched)})")
     if unmatched:
         lines.append("Retried 7 days after each try. Fix one with a `collection` override keyed by its "
-                     "TrueAchievements game id (`{\"deku\": \"<slug>\"}`, or `\"skip\"`); an override skips "
+                     "displayed id (TA ids use just the number; `{\"deku\": \"<slug>\"}`, or `\"skip\"`); an override skips "
                      "the release-date check.")
-    lines += [f"- {t} (TA {i}): {why}" for t, i, why in unmatched]
+    lines += [f"- {t} ({_override_id(i)}): {why}" for t, i, why in unmatched]
     lines += [
         "## Counts",
-        f"- Xbox 360 games owned on TrueAchievements (Owned or Games with Gold): "
+        f"- Xbox 360 games owned on {source}: "
         f"{sum(r.ownership in OWNED_360 for r in is_360)}",
         f"- Already in the Deku collection: {already}",
         f"- Same game as another row (one Deku entry per game): {sum(r.platform == X360 for r in plan.duplicates)}",
         f"- Skipped by override: {sum(r.platform == X360 for r in plan.skipped_override)}",
         f"- Unmatched, cooling 7 days between tries: {len(unmatched)}",
         f"- Waiting for a lookup: {waiting}",
-        f"- Waiting for TrueAchievements' release date: {undated}",
+        f"- Waiting for a release date: {undated}",
         "Set COLLECTION_360_DRY_RUN to \"false\" to add them.",
     ]
     return "\n".join(lines), counts
 
 
-def _report(run, res: StepResult, rows: list[OwnedRow], plan: CollectionPlan, state) -> None:
-    _report_plan(run, res, rows, plan, state)
-    _report_360(run, rows, plan, state)
+def _report(run, res: StepResult, rows: list[OwnedRow], plan: CollectionPlan, state, source) -> None:
+    _report_plan(run, res, rows, plan, state, source)
+    _report_360(run, rows, plan, state, source)
 
 
-def _report_360(run, rows: list[OwnedRow], plan: CollectionPlan, state) -> None:
+def _report_360(run, rows: list[OwnedRow], plan: CollectionPlan, state, source) -> None:
     if not run.collection_360_dry:
         state.collection_360_review = None  # a later 360 dry run pings its first plan again
         try:
@@ -815,7 +873,7 @@ def _report_360(run, rows: list[OwnedRow], plan: CollectionPlan, state) -> None:
         except Exception as e:  # noqa: BLE001
             run.issue(f"Vikunja Xbox 360 collection review task not closed ({type(e).__name__})")
         return
-    body, counts = review_360_body(rows, plan, state.collection)
+    body, counts = review_360_body(rows, plan, state.collection, source)
     sig = review_360_signature(rows, plan, state.collection)
     for line in body.splitlines():
         run.say(f"collection 360 plan | {line}")
@@ -833,9 +891,9 @@ def _report_360(run, rows: list[OwnedRow], plan: CollectionPlan, state) -> None:
                    f"{counts['unmatched']}; waiting {counts['waiting']}.\nReview the plan in Vikunja (Wishlist Sync).")
 
 
-def _report_plan(run, res: StepResult, rows: list[OwnedRow], plan: CollectionPlan, state) -> None:
+def _report_plan(run, res: StepResult, rows: list[OwnedRow], plan: CollectionPlan, state, source) -> None:
     if res.dry_run:
-        body, counts = review_body(rows, plan, state.collection, state.collection_unconfirmed)
+        body, counts = review_body(rows, plan, state.collection, state.collection_unconfirmed, source)
         sig = review_signature(rows, plan, state.collection, state.collection_unconfirmed)
         res.body = body
         for line in body.splitlines():

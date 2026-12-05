@@ -63,6 +63,8 @@ report.
 | `VIKUNJA_URL`, `VIKUNJA_TOKEN` | Task reporting (project "Wishlist Sync") |
 | `APPRISE_URL` | Notifications |
 | `DRY_RUN` | `true` (default) plans only; `false` applies changes |
+| `COLLECTION_SOURCE` | Set to `game-library` to source Deku collection additions from confirmed Xbox copies. The default `trueachievements` uses the existing TA collection reader. |
+| `GAME_LIBRARY_READ_TOKEN` | Read-only token for the Game Library collection endpoint. Use a separate `GAME_LIBRARY_TOKEN` for ingest. |
 | `COLLECTION_DRY_RUN` | The collection step's own switch: `true` (default) plans only; `false` adds to the Deku collection. A dry run (`DRY_RUN` or `--dry-run`) is always dry here too |
 | `LIBRARY_DRY_RUN` | The library step's own switch: `true` (default) plans only; `false` writes to the TrueAchievements Game Collection. A dry run (`DRY_RUN` or `--dry-run`) is always dry here too |
 | `WSYNC_LIBRARY_AFTER` | `HH:MM` (UTC, default `12:30`): the library step's daily pass starts at the first run past this time. Keep it just after TA's own daily purchase import (about 12:30 UTC), so the pass doesn't look up and write games TA adds itself, and at `WSYNC_TA_READ_AFTER`: the pass and the collection step's daily read then fall in the same run and share one TA collection read (see "Library step") |
@@ -438,6 +440,20 @@ hidden; see [State](#state)), and unfinished writes are lost. The token file is 
 survives.
 
 ## Deku collection step
+
+With `COLLECTION_SOURCE=game-library`, the writer reads `GET /v1/collection/xbox` once.
+Game Library evaluates source readiness and exports confirmed Xbox ownership in one snapshot.
+An unavailable source, failed request or malformed response stops collection additions for the run.
+Deku's own item read, write-ahead guard, verification, pacing and per-run lookup budget apply to each addition.
+
+Game Library games use `game:<id>` in the collection overrides. Existing TA overrides also apply when the
+export identifies the legacy TA row. One/Series additions require an owned generation offered by the Deku
+item. Same-name Game Library releases require an explicit Deku slug. Xbox 360 follows the release-date
+check described below. For a read-only count using only the Game Library endpoint, run
+`python -m wsync.gamelib_collection` with the service URL and read token.
+
+### TrueAchievements source
+
 
 Runs after the wishlist step has finished and saved its state; nothing in it can change or fail
 the wishlist step's work. It doesn't use the feed, so it also runs when the wishlist step rejected

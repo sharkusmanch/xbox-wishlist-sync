@@ -1,0 +1,80 @@
+"""Read the Game Library's atomic export of confirmed console ownership for the Deku writer."""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date
+
+from .ta_coll import OwnedRow
+from .xbox import XboxError
+
+
+PLATFORMS = {"xbox-series": "xbox-series-x-s", "xbox-one": "xbox-one", "xbox-360": "xbox-360"}
+MEDIA = {"digital": "Digital", "disc-to-digital": "Disc-to-Digital", "disc": "Disc", "unknown": ""}
+
+
+@dataclass(frozen=True)
+class LibraryRow(OwnedRow):
+    # Negative keys are private to Game Library games, disjoint from historical positive TA IDs.
+    legacy_ids: tuple[int, ...] = ()
+    licensed: tuple[tuple[str, str], ...] = ()  # platform, media for copies of this release
+
+
+def _positive(value):
+    return type(value) is int and value > 0
+
+
+def read_collection(http, url, token) -> list[LibraryRow]:
+    if not url or not token:
+        raise ValueError("GAME_LIBRARY_URL and GAME_LIBRARY_READ_TOKEN are required")
+    status, payload = http.request("GET", url.rstrip("/") + "/v1/collection/xbox",
+                                   headers={"Authorization": "Bearer " + token})
+    if status != 200:
+        raise XboxError(f"Game Library collection returned HTTP {status}")
+    rows = payload.get("rows")
+    if not isinstance(rows, list) or type(payload.get("count")) is not int or len(rows) != payload["count"]:
+        raise ValueError("incomplete Game Library collection")
+    copies = defaultdict(list)
+    associations = defaultdict(set)
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid Game Library collection row")
+        gid, title = row.get("game_id"), row.get("title")
+        platforms, fmt = row.get("platforms"), row.get("format")
+        released, ta_id = row["released"], row["ta_id"]
+        if (not _positive(gid) or not isinstance(title, str) or not title.strip()
+                or not isinstance(platforms, list) or not platforms
+                or any(p not in PLATFORMS for p in platforms) or fmt not in MEDIA
+                or (ta_id is not None and not _positive(ta_id))):
+            raise ValueError("invalid Game Library collection row")
+        if released is not None:
+            date.fromisoformat(released)
+        for platform in platforms:
+            if ta_id:
+                associations[ta_id].add((gid, title, platform))
+            copies[gid].append((platform, fmt, title, released, ta_id))
+    output = []
+    for gid, options in sorted(copies.items()):
+        # Keep platform, format and release date from the same copy. Digital first for dual-format games.
+        options.sort(key=lambda c: (list(PLATFORMS).index(c[0]), list(MEDIA).index(c[1]),
+                                    c[2], c[3] is None, c[3] or ""))
+        platform, fmt, title, released, _ = options[0]
+        same_release = [(d, key) for p, _, t, d, key in options if p == platform and t == title]
+        dates = {d for d, _ in same_release if d}
+        released = next(iter(dates)) if len(dates) == 1 else None
+        ids = {key for d, key in same_release if key and len(associations[key]) == 1 and (d == released or d is None)}
+        licensed = tuple(dict.fromkeys((PLATFORMS[p], MEDIA[f]) for p, f, t, _, _ in options if t == title))
+        output.append(LibraryRow(-gid, title, PLATFORMS[platform], "Owned", MEDIA[fmt], released,
+                                 tuple(sorted(ids)), licensed))
+    return output
+
+
+if __name__ == "__main__":
+    import json
+    import os
+    from .xbox import UrllibHttp
+
+    rows = read_collection(UrllibHttp(), os.environ["GAME_LIBRARY_URL"], os.environ["GAME_LIBRARY_READ_TOKEN"])
+    print(json.dumps({"games": len(rows), "per_platform": {
+        p: sum(row.platform == p for row in rows) for p in PLATFORMS.values()
+    }}))

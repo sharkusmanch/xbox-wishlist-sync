@@ -114,9 +114,13 @@ def load_collection_overrides(path: Path) -> dict[int, dict]:
         raise OverridesError("collection overrides must be an object keyed by TrueAchievements game id")
     out: dict[int, dict] = {}
     for key, entry in section.items():
-        if not isinstance(key, str) or not key.strip().isascii() or not key.strip().isdigit() or int(key) < 1:
-            raise OverridesError(f"collection override {key!r}: key must be a positive TrueAchievements game id")
-        label = f"collection override {int(key)}"
+        key = key.strip() if isinstance(key, str) else ""
+        library = key.startswith("game:")
+        number = key.removeprefix("game:")
+        if not number.isascii() or not number.isdigit() or int(number) < 1:
+            raise OverridesError(f"collection override {key!r}: expected a positive TA id or game:<library id>")
+        cache_key = -int(number) if library else int(number)
+        label = f"collection override {key}"
         if not isinstance(entry, dict):
             raise OverridesError(f"{label}: must be an object")
         unknown = set(entry) - _COLLECTION_KEYS
@@ -126,9 +130,9 @@ def load_collection_overrides(path: Path) -> dict[int, dict]:
             raise OverridesError(f"{label}: deku is required")
         if "note" in entry and not isinstance(entry["note"], str):
             raise OverridesError(f"{label}: note must be text")
-        if int(key) in out:
+        if cache_key in out:
             raise OverridesError(f"{label}: given more than once")
-        out[int(key)] = {"deku": _slug(label, "deku", entry["deku"])}
+        out[cache_key] = {"deku": _slug(label, "deku", entry["deku"])}
     return out
 
 
