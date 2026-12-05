@@ -14,10 +14,18 @@ MEDIA = {"digital": "Digital", "disc-to-digital": "Disc-to-Digital", "disc": "Di
 
 
 @dataclass(frozen=True)
+class License:
+    platform: str
+    media: str
+    dates: frozenset[str]
+    legacy_ids: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class LibraryRow(OwnedRow):
     # Negative keys are private to Game Library games, disjoint from historical positive TA IDs.
     legacy_ids: tuple[int, ...] = ()
-    licensed: tuple[tuple[str, str], ...] = ()  # platform, media for copies of this release
+    licensed: tuple[License, ...] = ()
 
 
 def _positive(value):
@@ -59,13 +67,16 @@ def read_collection(http, url, token) -> list[LibraryRow]:
         options.sort(key=lambda c: (list(PLATFORMS).index(c[0]), list(MEDIA).index(c[1]),
                                     c[2], c[3] is None, c[3] or ""))
         platform, fmt, title, released, _ = options[0]
-        same_release = [(d, key) for p, _, t, d, key in options if p == platform and t == title]
-        dates = {d for d, _ in same_release if d}
-        released = next(iter(dates)) if len(dates) == 1 else None
-        ids = {key for d, key in same_release if key and len(associations[key]) == 1 and (d == released or d is None)}
-        licensed = tuple(dict.fromkeys((PLATFORMS[p], MEDIA[f]) for p, f, t, _, _ in options if t == title))
-        output.append(LibraryRow(-gid, title, PLATFORMS[platform], "Owned", MEDIA[fmt], released,
-                                 tuple(sorted(ids)), licensed))
+        licensed = []
+        for generation in dict.fromkeys(p for p, _, t, _, _ in options if t == title):
+            matches = [c for c in options if c[0] == generation and c[2] == title]
+            dates = frozenset(d for _, _, _, d, _ in matches if d)
+            ids = {key for _, _, _, _, key in matches if key and len(associations[key]) == 1}
+            licensed.append(License(PLATFORMS[generation], MEDIA[matches[0][1]], dates, tuple(sorted(ids))))
+        first = licensed[0]
+        released = next(iter(first.dates)) if len(first.dates) == 1 else None
+        output.append(LibraryRow(-gid, title, first.platform, "Owned", first.media, released,
+                                 first.legacy_ids, tuple(licensed)))
     return output
 
 

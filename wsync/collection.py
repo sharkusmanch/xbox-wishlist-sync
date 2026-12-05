@@ -445,9 +445,10 @@ def _ta_failed(err: str) -> str:
 
 
 class _Step:
-    def __init__(self, run, deku, state, plan: CollectionPlan, now: datetime, dry: bool, res: StepResult):
+    def __init__(self, run, deku, state, plan: CollectionPlan, now: datetime, dry: bool, res: StepResult, overrides):
         self.run, self.deku, self.state, self.plan = run, deku, state, plan
         self.now, self.dry, self.res = now, dry, res
+        self.overrides = overrides
         self.override: str | None = None  # the override slug of the lookup under way
 
     def _item(self, slug: str) -> DekuItem:
@@ -490,7 +491,7 @@ class _Step:
             return self._recheck(row, self._item(guard["slug"]), guard)
         slug, how = self.plan.slugs.get(row.ta_id), "override"
         self.override = slug
-        if slug is None and cached.get("status") == FOUND and cached.get("slug"):
+        if slug is None and not isinstance(row, LibraryRow) and cached.get("status") == FOUND and cached.get("slug"):
             slug, how = cached["slug"], "cached"
         it = None
         if slug:
@@ -521,15 +522,28 @@ class _Step:
         fmt = deku_format(row.media)
         if isinstance(row, LibraryRow) and row.platform != X360:
             target = None
-            for platform, media in row.licensed:
-                if self.override and platform != row.platform:
+            for copy in row.licensed:
+                if copy.platform not in TARGET or TARGET[copy.platform] not in it.offered:
                     continue
-                if platform in TARGET and TARGET[platform] in it.offered:
-                    target = TARGET[platform]
-                    fmt = deku_format(media)
-                    break
+                if copy.platform != row.platform and (self.override or any(k in self.overrides for k in copy.legacy_ids)):
+                    continue
+                if not self.override and copy.dates:
+                    if len(copy.dates) != 1:
+                        continue
+                    if it.released:
+                        try:
+                            delta = date.fromisoformat(next(iter(copy.dates))) - date.fromisoformat(it.released)
+                        except ValueError:
+                            continue
+                        if abs(delta) > DATE_WINDOW:
+                            continue
+                target = TARGET[copy.platform]
+                fmt = deku_format(copy.media)
+                break
         else:
             target = choose_platform(row.platform, it.offered)
+        if target is None and isinstance(row, LibraryRow):
+            return self._record(row, NONE, None, f"{it.slug} has no eligible Xbox release")
         if target is None:
             return self._record(row, NONE, None, f"{it.slug} is not listed for any Xbox platform")
         if row.platform == X360 and not self.override and not confirms_360(row.released, it.released):
@@ -621,8 +635,6 @@ def _library_overrides(rows, overrides, cache):
                 if not current or current.get("checked", "") < old.get("checked", ""):
                     cache[str(row.ta_id)] = dict(old)
                 break
-            if str(row.ta_id) not in cache and old.get("title") == row.title:
-                cache[str(row.ta_id)] = dict(old)
         if SKIP in slugs or len(slugs) > 1 or (not slugs and len(names[norm(match_title(row))]) > 1):
             result[row.ta_id] = {"deku": SKIP}
         elif slugs:
@@ -677,7 +689,7 @@ def run_collection_step(run, deku, ta, state, overrides: dict[int, dict], now: d
             f"{len(plan.cooling)}, duplicates {len(plan.duplicates)}, Xbox 360 games without a release date "
             f"{len(plan.waiting_date)}, lookups {len(plan.lookups)}, backlog {plan.backlog}")
 
-    step = _Step(run, paced, state, plan, now, dry, res)
+    step = _Step(run, paced, state, plan, now, dry, res, overrides)
     for n, row in enumerate(plan.lookups):
         if run.past_deadline():
             res.stopped = "write deadline"

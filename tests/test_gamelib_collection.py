@@ -99,7 +99,7 @@ def test_generations_and_editions_do_not_share_ta_overrides_or_dates():
     original["released"] = "2018-01-01"
     (row,) = read_collection(Export([original, upgraded]), "http://library", "test-read")
     assert row.legacy_ids == (34,)
-    assert row.released is None and row.licensed == (("xbox-series-x-s", "Digital"),)
+    assert row.released is None and [(c.platform, c.media) for c in row.licensed] == [("xbox-series-x-s", "Digital")]
     upgraded["title"] = original["title"]
     (row,) = read_collection(Export([original, upgraded]), "http://library", "test-read")
     assert row.legacy_ids == (34,) and row.released is None
@@ -116,3 +116,31 @@ def test_ambiguous_legacy_id_is_not_used_for_overrides():
     rows = read_collection(Export([copy(8, "Alpha", ta_id=1), copy(9, "Beta", ta_id=1)]),
                            "http://library", "test-read")
     assert all(not row.legacy_ids for row in rows)
+
+
+def test_legacy_skip_excludes_the_alternate_generation(tmp_path):
+    rows = [copy(7, "Alpha Quest", ta_id=13), copy(7, "Alpha Quest", ("xbox-series",), ta_id=14)]
+    h = harness(tmp_path, rows, {"collection": {"13": {"deku": "skip"}}})
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_one"}, "2015-08-01")
+    assert h.run() == 0 and not owns(h)
+
+
+def test_legacy_found_cache_cannot_select_between_current_candidates(tmp_path):
+    from wsync.state import State, save_state
+
+    h = harness(tmp_path, [copy(7, "Alpha Quest", ta_id=13)])
+    state = State()
+    state.collection["13"] = {"title": "Alpha Quest", "slug": "alpha-quest", "status": "found",
+                              "checked": "2026-11-01T00:00:00+00:00"}
+    save_state(h.cfg.state, state)
+    h.deku.games["remake"] = ("Alpha Quest", {"xbox_one"}, "2026-11-01")
+    assert h.run() == 0 and not owns(h)
+
+
+@pytest.mark.parametrize("platforms", [[("xbox-one",)], [("xbox-series",), ("xbox-one",)]])
+def test_conflicting_release_date_excludes_the_offered_generation(tmp_path, platforms):
+    rows = [copy(7, "Alpha Quest", platform) for platform in platforms]
+    rows[-1]["released"] = "2015-08-01"
+    h = harness(tmp_path, rows)
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_one"}, "2023-08-01")
+    assert h.run() == 0 and not owns(h)
