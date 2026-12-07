@@ -2,7 +2,8 @@
 
 Two community sources, neither official:
   - TrueAchievements' two Disc to Digital lists ("converts" and "unsupported"), a few
-    pages each, fetched through the TA client and cached for 7 days (a failed refresh backs off: 7 days with a copy, 24 hours without).
+    pages each. A new game, changed title or changed XCT evidence can refresh a copy
+    at least 7 days old. A failed refresh backs off 7 days with a copy, 24 hours without.
   - XCT.live, queried per wishlist game only (its terms allow per-query use, never bulk
     paging), cached for 7 days and capped per run.
 
@@ -241,26 +242,28 @@ def _age(value: str | None, now: datetime) -> timedelta | None:
         return None
 
 
-def _ta_lists(state: State, fetch: Fetcher, now: datetime) -> dict:
-    """The TA lists: the cached copy for 7 days, then one refresh attempt.
+def _have_ta_lists(cached: dict) -> bool:
+    return all(isinstance(cached.get(status), list) for status in TA_LISTS)
 
-    A failed attempt is stamped `tried`: with a copy the next attempt waits 7 days and the copy
-    is served; with none it waits 24 hours, the first failure raising and the runs inside the
-    wait raising D2DWaiting (no lists: no verdict rests on XCT alone). A TAPaused (nothing was
-    sent) serves the copy, or with none passes through; it stamps nothing. A success replaces the
-    whole record, clearing `tried`.
+
+def _refresh_ta_lists(state: State, fetch: Fetcher, now: datetime) -> bool:
+    """Meet an outstanding need for current lists. True means a fresh copy is available.
+
+    False leaves a usable stale copy after a pause, failure or back-off. Without a copy, the
+    first failure raises and the runs inside the 24 h wait raise D2DWaiting. A TAPaused
+    stamps nothing and passes through if there is no copy.
     """
     from .ta import TAPaused  # ta imports this module
 
-    cached = state.ta_lists or {}
-    have = isinstance(cached.get("yes"), list) and isinstance(cached.get("no"), list)
+    cached = state.ta_lists
+    have = _have_ta_lists(cached)
     age = _age(cached.get("fetched"), now)
     if have and age is not None and age < TA_TTL:
-        return cached
+        return True
     since_try = _age(cached.get("tried"), now)
     if since_try is not None and since_try < (TA_TTL if have else TA_RETRY_NO_COPY):
         if have:
-            return cached
+            return False
         due = _parse_time(cached["tried"]) + TA_RETRY_NO_COPY
         raise D2DWaiting(f"no copy of the TrueAchievements lists and the last read failed; next read from "
                          f"{due.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC")
@@ -271,15 +274,16 @@ def _ta_lists(state: State, fetch: Fetcher, now: datetime) -> dict:
             raise
         log.warning("d2d: TrueAchievements Disc to Digital lists not refreshed (%s); using the copy read %s",
                     type(e).__name__, str(cached.get("fetched") or "?")[:10])
-        return cached
+        return False
     except Exception:
         # A stale list beats none; with nothing cached the run can't judge, so fail loudly (once).
-        state.ta_lists = {**cached, "tried": now.isoformat()}
+        cached["tried"] = now.isoformat()
         if have:
-            return state.ta_lists
+            return False
         raise
-    state.ta_lists = {"fetched": now.isoformat(), **lists}
-    return state.ta_lists
+    cached.update(fetched=now.isoformat(), **lists)
+    cached.pop("tried", None)
+    return True
 
 
 def _keys(titles) -> set[str]:
@@ -303,13 +307,28 @@ def refresh_verdicts(
     """productId -> verdict (yes / no / disputed / None). Mutates state.ta_lists and state.d2d.
 
     The XCT answer is cached for 7 days, but the verdict is recombined with the current TA
-    lists on every run. DLC gets None. Due lookups run oldest attempt first (never-attempted
-    first), up to the per-run budget; each attempt is recorded (`attempted`), and an attempt
-    that ends incomplete or in an error keeps any older answer. Items without a fresh answer
+    lists on every run. TA list age matters only for a new game, title or material XCT answer,
+    or a refresh that still needs to finish. DLC gets None. Due XCT lookups run oldest attempt
+    first (never-attempted first), up to the per-run budget. Each attempt is recorded (`attempted`).
+    An attempt that ends incomplete or in an error keeps any older answer. Items without a fresh answer
     fall back to the last cached XCT answer, else TA alone, and are retried on later runs.
     """
-    lists = _ta_lists(state, fetch, now)
-    yes_keys, no_keys = _keys(lists["yes"]), _keys(lists["no"])
+    titles = {i.product_id: norm(i.title) for i in items if not is_dlc(i)}
+    inputs = state.ta_lists.get("inputs", {})
+    for pid in inputs.keys() - titles.keys():
+        # A returning game needs a fresh evaluation. Keep the title its XCT cache belongs to.
+        inputs[pid].pop("reviewed_xct", None)
+    if not titles:
+        return {i.product_id: None for i in items}
+    if not _have_ta_lists(state.ta_lists):
+        _refresh_ta_lists(state, fetch, now)  # no XCT reads or verdicts without a TA copy
+
+    state.ta_lists["inputs"] = inputs
+    for pid, title in titles.items():
+        if pid in inputs and inputs[pid]["title"] != title:
+            state.d2d.pop(pid, None)  # the prior title's answer cannot judge this one
+            del inputs[pid]
+        inputs.setdefault(pid, {"title": title})
 
     def entry_of(pid: str) -> dict | None:
         e = state.d2d.get(pid)
@@ -353,6 +372,19 @@ def refresh_verdicts(
             continue
         state.d2d[pid] = {**(entry_of(pid) or {}), "attempted": now.isoformat()}
 
+    current_xct = {pid: answers.get(pid, (entry_of(pid) or {}).get("xct")) for pid in titles}
+    # With no TA evidence, verdict() groups XCT's three disputed states together. Only
+    # record the evidence as reviewed once the shared lists are current for this input.
+    evidence = {pid: verdict(False, False, xct) for pid, xct in current_xct.items()}
+    needs_lists = any(
+        "reviewed_xct" not in inputs[pid] or inputs[pid]["reviewed_xct"] != value
+        for pid, value in evidence.items()
+    )
+    if needs_lists and _refresh_ta_lists(state, fetch, now):
+        for pid, value in evidence.items():
+            inputs[pid]["reviewed_xct"] = value
+    yes_keys, no_keys = _keys(state.ta_lists["yes"]), _keys(state.ta_lists["no"])
+
     out: dict[str, str | None] = {}
     for item in items:
         pid = item.product_id
@@ -361,15 +393,12 @@ def refresh_verdicts(
             continue
         keys = {norm(item.title), base_title(item.title)} - {""}
         ta_yes, ta_no = bool(keys & yes_keys), bool(keys & no_keys)
-        entry = entry_of(pid)
+        result = verdict(ta_yes, ta_no, current_xct[pid])
         if pid in answers:
-            result = verdict(ta_yes, ta_no, answers[pid])
             state.d2d[pid] = {"verdict": result, "checked": now.isoformat(), "xct": answers[pid],
                               "attempted": now.isoformat()}
-        else:
-            result = verdict(ta_yes, ta_no, entry["xct"] if entry and "xct" in entry else None)
-            if fresh(entry):
-                state.d2d[pid] = {**entry, "verdict": result}
+        elif fresh(entry := entry_of(pid)):
+            state.d2d[pid] = {**entry, "verdict": result}
         out[pid] = result
     log.info("d2d: XCT lookups this run: hit %d, unlisted %d, incomplete %d, error %d, deferred %d",
              counts["hit"], counts["unlisted"], counts["incomplete"], counts["error"], counts["deferred"])

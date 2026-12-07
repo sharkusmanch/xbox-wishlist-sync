@@ -136,6 +136,7 @@ def test_licences_ending_on_empty_pages_with_a_token_are_recorded_unexhausted(tm
     assert base.run() == 0
     h = library_only(tmp_path / "tail")
     h.xbox.own(pid(1), "Example Twin")
+    complete_read = h.xbox.request
     pages = _empty_token_tail(h)
     caplog.clear()
     assert h.run() == 0
@@ -144,9 +145,19 @@ def test_licences_ending_on_empty_pages_with_a_token_are_recorded_unexhausted(tm
     assert slot["completeness"]["chains"] == [{"name": "licences", "exhausted": False},
                                               {"name": "orders", "exhausted": True}]
     assert [e["key"] for e in slot["entries"]] == [pid(1)]
-    assert load_state(h.cfg.state).library == load_state(base.cfg.state).library  # nothing else changes
+    assert h.ta.calls == base.ta.calls and h.reporter.library_tasks == base.reporter.library_tasks
     notes = [(r.levelno, r.getMessage()) for r in caplog.records if "empty page" in r.getMessage()]
     assert notes == [(logging.INFO, "library: the licence list ended on an empty page that still carried a token")]
+
+    h.now += DAY
+    h.ta.calls.clear()
+    h.xbox.request = complete_read
+    _empty_token_tail(h)  # the same positive ownership on another partial read
+    assert h.run() == 0 and h.ta.calls == []
+    assert load_state(h.cfg.state).outbox[outbox.MICROSOFT]["generation"] == h.now.isoformat()
+    h.now += DAY
+    h.xbox.request = complete_read  # only a full source read establishes the full-account comparison
+    assert h.run() == 0 and h.ta.calls == [("collection",)]
 
 
 def test_library_step_records_a_failed_microsoft_read(tmp_path):

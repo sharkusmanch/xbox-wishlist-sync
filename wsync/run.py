@@ -3,7 +3,7 @@
 Order (each list is handled independently; a failure on one never blocks the other):
   1. load state, the feed (with its staleness / shrink guards) and the overrides: no login
      happens unless all three are sound;
-  2. read both wishlists (logging in when the stored session has expired);
+  2. read the Deku wishlist and load the last complete TA wishlist for this account;
   3. refresh the Disc to Digital verdicts (Deku formats);
   4. resolve every Xbox item on every list: override, then the cached mapping (re-validated),
      then search plus a confident pick. A TrueAchievements lookup that found nothing to add is kept
@@ -564,11 +564,11 @@ def _ta_ids(key: str) -> tuple[int, int]:
     return int(game), int(dlc or 0)
 
 
-def _ta_miss_key(item: XboxItem, ov: dict) -> list:
-    """What a stored TA lookup result depends on: the base title, the feed's kind and product kind, and the item's TA
-    override (None without one). Any change, an override's removal included, means a new lookup."""
+def _ta_lookup_key(item: XboxItem, ov: dict, *, matched: bool = False) -> list:
+    """Exact edition titles can identify different matches. Misses keep their existing base-title retry schedule."""
     override = {k: ov[k] for k in ("ta", "ta_dlc") if ov.get(k)}
-    return [base_title(item.title), item.kind, item.product_kind, override or None]
+    title = norm(item.title) if matched else base_title(item.title)
+    return [title, item.kind, item.product_kind, override or None]
 
 
 def _pid_hash(pid: str) -> int:
@@ -690,6 +690,7 @@ class _Run:
         self.reporter: Any = NullReporter()
         self.start = deps.monotonic()
         self.state = State()
+        self.ta_account = hashlib.sha256(cfg.ta_gamertag.strip().casefold().encode()).hexdigest()
         self.overrides: dict[str, dict] = {}
         self.deku_items: dict[str, DekuItem] = {}
         self._clients: dict[str, Any] = {}
@@ -938,7 +939,7 @@ class _Run:
         self._read(deku, with_platforms=True)
         if ta.enabled and ta.client is not None and not ta.failed and not self.ta_admit(1):
             self._paused(ta, "no room left in the day's TrueAchievements request budget")
-        self._read(ta)
+        cached_ta = self._load_ta_wishlist(ta)
 
         # 3. Disc to Digital verdicts (only Deku formats use them)
         verdicts: dict[str, str | None] = {}
@@ -949,12 +950,14 @@ class _Run:
         # 4. matching
         if deku.active:
             self._match(deku, self._deku_resolve)
+            self._related_to_stale(deku)
         if ta.active:  # stored TA results are reused without a request; a failed lookup backs off, not retried at once
             self._match(ta, self._ta_resolve, reuse=self._ta_reused, failed=self._ta_failed,
                         retry=lambda e: isinstance(e, FlareSolverrError))
 
         # 5. plan
-        plan = self._plan(lists, verdicts, d2d_ok)
+        ta_plan, held_removals = self._plan_ta(ta, cached_ta)
+        plan = self._plan(lists, verdicts, d2d_ok, ta_plan)
         self._log_plan(plan)
 
         # 6. apply
@@ -966,6 +969,8 @@ class _Run:
                 self._apply_ta(ta, plan.ta, applied.ta)
 
         # 7. state, then reporting
+        if ta.active and self.state.ta_wishlist and (not cached_ta or not cfg.dry_run):
+            self.state.ta_wishlist["held"] = held_removals
         self._save_state(items, lists, ta_client)
         keep = {KIND[n] for n, lst in lists.items() if not lst.active}
         if not deku.active or not d2d_ok:
@@ -1097,6 +1102,9 @@ class _Run:
             return
         if lst.failed or lst.client is None:
             return
+        if lst.name == "ta":
+            self.state.ta_wishlist = {}
+            lst.current = None
         try:
             if with_platforms:
                 lst.current = lst.client.wishlist(with_platforms=True)
@@ -1115,6 +1123,26 @@ class _Run:
             if not lst.current:
                 lst.pause.append("the Deku Deals wishlist read as empty")
                 self.issue("Deku Deals wishlist read as empty (0 entries): no Deku removals this run")
+        else:
+            self._remember_ta_wishlist(lst.current)
+
+    def _remember_ta_wishlist(self, entries: dict[str, Entry]) -> None:
+        self.state.ta_wishlist = {"account": self.ta_account,
+                                  "rows": {target: e.title for target, e in entries.items()}}
+
+    def _load_ta_wishlist(self, lst: _List) -> bool:
+        """Use a complete observation for planning. An absent or invalid snapshot needs a live read."""
+        snapshot = self.state.ta_wishlist
+        if lst.enabled and not lst.failed and lst.client is not None and isinstance(snapshot, dict):
+            rows = snapshot.get("rows")
+            if (snapshot.get("account") == self.ta_account and isinstance(rows, dict)
+                    and all(re.fullmatch(r"[1-9][0-9]*(?::[1-9][0-9]*)?", k) and isinstance(title, str)
+                            for k, title in rows.items())):
+                lst.current = {k: Entry(k, title) for k, title in rows.items()}
+                self.say(f"ta: using last verified wishlist ({len(rows)} entries)")
+                return True
+        self._read(lst)
+        return False
 
     # ---- 3. verdicts
 
@@ -1180,7 +1208,6 @@ class _Run:
         if lst.no_room:
             self.say(f"{lst.name}: {lst.no_room} lookup{'s' if lst.no_room != 1 else ''} deferred to a later run (no "
                      "room left in the day's TrueAchievements request budget)", logging.WARNING)
-        self._related_to_stale(lst)
 
     def _lookup(self, lst: _List, resolve, item: XboxItem, retry, failed) -> Match:
         """One item's match; whatever goes wrong becomes a transient result (or stops the list), never "none"."""
@@ -1450,15 +1477,18 @@ class _Run:
             raise _Deferred
         if not self.ta_admit(LOOKUP_REQUESTS + WRITE_RESERVE, "wishlist"):  # lookups never spend what writes need
             raise _NoRoom
+        slug = ov.get("ta")
         if override:
             m = self._ta_override(item, ov)
         else:
             m, game = self._ta_dlc(item) if is_dlc(item) else self._ta_game(item.title)
-            if m.status == "matched" and game is not None:
-                gid, dlc = _ta_ids(m.target)
-                self.state.mapping.setdefault(pid, {}).update(
-                    ta={"game": gid, "dlc": dlc, "slug": game.slug}, ta_key=base_title(item.title),
-                    ta_title=m.candidates[0] if m.candidates else game.title)
+            if game is not None:
+                slug = game.slug
+        if m.status == "matched":
+            gid, dlc = _ta_ids(m.target)
+            self.state.mapping.setdefault(pid, {}).update(
+                ta={"game": gid, "dlc": dlc, "slug": slug}, ta_key=_ta_lookup_key(item, ov, matched=True),
+                ta_title=m.candidates[0] if m.candidates else item.title)
         self._ta_looked_up(item, ov, m)
         return m
 
@@ -1472,15 +1502,21 @@ class _Run:
         ov = self.overrides.get(pid, {})
         entry = self.state.mapping.get(pid) or {}
         slug, m = ov.get("ta"), None
-        if slug or ov.get("ta_dlc"):
-            if slug and (ov.get("ta_dlc") or not is_dlc(item)) and self._ta_override_page(pid, slug) is not None:
-                m = self._ta_override(item, ov)  # the cached id: no page fetch, and no DLC list needed
-        else:
-            ta_map = entry.get("ta")
-            if (isinstance(ta_map, dict) and entry.get("ta_key") == base_title(item.title)
-                    and isinstance(ta_map.get("game"), int) and isinstance(ta_map.get("dlc", 0), int)):
+        ta_map = entry.get("ta")
+        if (isinstance(ta_map, dict) and type(ta_map.get("game")) is int and ta_map["game"] > 0
+                and type(ta_map.get("dlc", 0)) is int and ta_map.get("dlc", 0) >= 0):
+            stored = entry.get("ta_key")
+            # Older versions kept only an automatic match's base title. An edition suffix needs one fresh lookup.
+            key = _ta_lookup_key(item, ov, matched=True)
+            legacy = (not slug and not ov.get("ta_dlc") and stored == key[0]
+                      and bool(ta_map.get("dlc")) == is_dlc(item))
+            if stored == key or legacy:
+                entry["ta_key"] = key
                 m = Match("matched", _ta_key(ta_map["game"], ta_map.get("dlc", 0)),
                           [entry.get("ta_title") or item.title])
+        if (m is None and slug and (ov.get("ta_dlc") or not is_dlc(item))
+                and self._ta_override_page(pid, slug) is not None):
+            m = self._ta_override(item, ov)  # the cached page supplies both values locally
         if m is None:
             m = self._ta_kept(item, ov, entry)
         if m is not None and entry:
@@ -1495,7 +1531,7 @@ class _Run:
         still a placeholder included), rebuilt exactly as the lookup returned it, placeholder marker included."""
         now, pid = self.deps.now(), item.product_id
         miss = entry.get("ta_miss")
-        if isinstance(miss, dict) and miss.get("key") == _ta_miss_key(item, ov):
+        if isinstance(miss, dict) and miss.get("key") == _ta_lookup_key(item, ov):
             checked, status, candidates = _utc(miss.get("checked")), miss.get("status"), miss.get("candidates")
             if (checked is not None and status in ("none", "ambiguous") and isinstance(candidates, list)
                     and now < recheck_due(pid, item.kind, checked)):
@@ -1514,15 +1550,15 @@ class _Run:
         if m.status in ("none", "ambiguous") and not is_transient(m):
             now = self.deps.now()
             entry["ta_miss"] = {"status": m.status, "candidates": list(m.candidates), "checked": now.isoformat(),
-                                "key": _ta_miss_key(item, ov)}
+                                "key": _ta_lookup_key(item, ov)}
             due = recheck_due(item.product_id, item.kind, now)
             self.say(f"ta: {item.title}: {m.status}, kept until {due:%Y-%m-%d %H:%M} UTC unless the game changes")
 
     def _ta_backed_off(self, item: XboxItem) -> Match | None:
-        """Transient, with no request, while the item is backed off after failed lookups of its key (`_ta_miss_key`):
+        """Transient, with no request, while the item is backed off after failed lookups of its key (`_ta_lookup_key`):
         a changed key, as for a kept miss, means a lookup at once."""
         backoff = (self.state.mapping.get(item.product_id) or {}).get("ta_backoff")
-        key = _ta_miss_key(item, self.overrides.get(item.product_id, {}))
+        key = _ta_lookup_key(item, self.overrides.get(item.product_id, {}))
         if not isinstance(backoff, dict) or backoff.get("key") != key:
             return None
         until = _utc(backoff.get("until"))
@@ -1536,7 +1572,7 @@ class _Run:
         ending on the hour, so the hourly run after the delay tries again. It is kept with the item's key: the failures
         of another key count from 1. Returns when that is, for the warning."""
         entry = self.state.mapping.setdefault(item.product_id, {})
-        key, prior = _ta_miss_key(item, self.overrides.get(item.product_id, {})), entry.get("ta_backoff")
+        key, prior = _ta_lookup_key(item, self.overrides.get(item.product_id, {})), entry.get("ta_backoff")
         n = prior.get("failures") if isinstance(prior, dict) and prior.get("key") == key else 0
         n = (n if isinstance(n, int) and n > 0 else 0) + 1
         delay = min(timedelta(hours=2 ** min(n - 1, 5)), BACKOFF_MAX)
@@ -1546,13 +1582,34 @@ class _Run:
 
     # ---- 5. plan
 
-    def _plan(self, lists: dict[str, _List], verdicts, d2d_ok: bool) -> Plan:
+    def _plan_ta(self, ta: _List, cached: bool) -> tuple[Plan, list[str]]:
+        """A cached wishlist can establish a no-op. Only a fresh list can authorize an add or removal."""
+        if not ta.active:
+            return Plan(), []
+        raw_matches = ta.matches
+        # A new list read can resolve a title collision with a stale row. An ambiguous lookup needs its own retry.
+        can_clear_hold = all(m.status != "ambiguous" for m in raw_matches.values())
+
+        def plan_from_current() -> tuple[Plan, list[str]]:
+            # The ambiguity check depends on which titles are currently on TA.
+            ta.matches = dict(raw_matches)
+            self._related_to_stale(ta)
+            plan = build_plan(ta.items, {}, ta.matches, {}, {}, ta.current, {})
+            held = sorted(e.target for e in plan.ta.paused_removes) if can_clear_hold else []
+            return plan, held
+
+        plan, held = plan_from_current()
+        if cached and not self.cfg.dry_run and (plan.ta.adds or plan.ta.removes
+                                                or (held and held != self.state.ta_wishlist.get("held"))):
+            self._read(ta)
+            return plan_from_current() if ta.active else (Plan(), [])
+        return plan, held
+
+    def _plan(self, lists: dict[str, _List], verdicts, d2d_ok: bool, tp: Plan) -> Plan:
         deku, ta = lists["deku"], lists["ta"]
         platforms = {s: it.offered for s, it in self.deku_items.items()}
         dp = build_plan(deku.items if deku.active else [], deku.matches, {}, verdicts,
                         deku.current if deku.active else {}, {}, platforms)
-        tp = build_plan(ta.items if ta.active else [], {}, ta.matches, {}, {},
-                        ta.current if ta.active else {}, {})
         plan = Plan(deku=dp.deku, ta=tp.ta)
         # A TA placeholder page is "no page yet", like an unannounced game: no task, nothing to fix.
         placeholder = {pid for pid, m in ta.matches.items() if m.status == "none" and m.candidates == [PLACEHOLDER]}
@@ -1681,6 +1738,14 @@ class _Run:
 
     def _apply_ta(self, lst: _List, lp: ListPlan, done: ListPlan) -> None:
         ta = lst.client
+        if lp.adds or lp.removes:
+            # A write can reach TA even when its response is lost. Persist this before the first request.
+            self.state.ta_wishlist = {}
+            try:
+                self.checkpoint()
+            except Exception as e:  # a failed checkpoint must stop the writes
+                self.issue(f"TrueAchievements writes skipped: could not save pending wishlist work ({type(e).__name__})")
+                return
         block = False
         stopped = False
         for n, e in enumerate(lp.adds):
@@ -1758,6 +1823,7 @@ class _Run:
                        + "; ".join(([f"not added: {', '.join(missing)}"] if missing else [])
                                    + ([f"still listed: {', '.join(lingering)}"] if lingering else [])))
         else:
+            self._remember_ta_wishlist(after)
             self.say(f"ta: verified {len(done.adds)} adds and {len(done.removes)} removes on re-read")
 
     # ---- 7. state and reporting

@@ -861,6 +861,7 @@ def test_failure_ping_is_deduplicated_until_the_issues_change(tmp_path):
     h.ta.fail_read = None
     assert h.run() == 0
     assert load_state(h.cfg.state).last_failure is None
+    h.cfg.dry_run = False  # applying the pending plan requires another complete live read
     h.ta.fail_read = IncompleteRead("read 2 of 4 rows")
     assert h.run() == 1 and len(fails()) == 2  # a new failure after a clean run pings again
     h.ta.fail_read = TAError("something else")
@@ -1736,6 +1737,10 @@ def test_related_to_stale_still_applies_to_reused_results(tmp_path):
         assert any(p.product_id == "PZ" and "Zeta Unseen Prologue" in p.detail for p in h.reporter.problems)
     del h.ta.list["888"]  # removed on TrueAchievements by hand
     assert run_at(h, NOW + timedelta(hours=3)) == ([], [])
+    assert any(p.product_id == "PZ" for p in h.reporter.problems)  # still the last observed wishlist
+    h.cfg.dry_run = False
+    write_feed(tmp_path, [*records, feed_record("PA", "Alpha Quest")])
+    assert run_at(h, NOW + timedelta(hours=4)) == (["Alpha Quest"], ["alpha-quest"])
     assert not any(p.product_id == "PZ" for p in h.reporter.problems)
     assert h.reporter.reviews[-1][0].skipped_unannounced == ["Zeta Unseen"]
 
@@ -1752,7 +1757,10 @@ def test_reused_results_ignore_match_budget_and_lst_stop(tmp_path):
         assert [e.target for e in plan.ta.adds] == ["101"]
         assert any(p.product_id == "PN" and p.detail == "no page found" for p in h.reporter.problems)
 
-    # past the lookup time budget (the read takes a minute)
+    # Restoring without a wishlist snapshot requires a live read, which takes a minute.
+    state = load_state(h.cfg.state)
+    state.ta_wishlist.clear()
+    save_state(h.cfg.state, state)
     write_feed(tmp_path, [feed_record("PQ", "Fresh Find"), *records])
     real_read = h.ta.wishlist
 
@@ -1956,10 +1964,10 @@ def test_a_lookup_without_room_in_the_ta_budget_is_deferred_not_stored_or_backed
     h.metered = True
     assert run_at(h, NOW)[0] == ["Nowhere Game"]
     write_feed(tmp_path, [feed_record("PN", "Nowhere Game"), feed_record("PQ", "Fresh Find")])
-    h.cfg.ta_budget_wishlist = 4  # a new day: the read leaves room for 3
+    h.cfg.ta_budget_wishlist = 4  # even with the saved wishlist, too little room to look up PQ
     assert run_at(h, at(2, 1)) == ([], [])
     state = load_state(h.cfg.state)
-    assert state.ta_requests["by"] == {"wishlist": 1}
+    assert state.ta_requests["by"] == {}
     assert "ta_miss" not in state.mapping.get("PQ", {}) and "ta_backoff" not in state.mapping.get("PQ", {})
     assert any(p.product_id == "PN" and p.detail == "no page found" for p in h.reporter.problems)  # the list synced
     assert h.reporter.keep_keys == {"PQ:unmatched-ta"}

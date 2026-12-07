@@ -15,7 +15,7 @@ class State:
     # lookups kept until due (see wsync.run): "ta_miss": {"status": "none"|"ambiguous", "candidates", "checked": iso,
     # "key": [base title, kind, product kind, TA override or None]} (an override page still a placeholder is a "none"
     # under its override's key); "ta_backoff": {"failures": n, "until": iso, "key": as "ta_miss"'s} (a back-off for
-    # another key is ignored)
+    # another key is ignored). A positive match's "ta_key" keeps the exact normalized title in the same key format.
     mapping: dict[str, dict] = field(default_factory=dict)
     # productId -> {"verdict": str, "checked": iso}
     d2d: dict[str, dict] = field(default_factory=dict)
@@ -78,6 +78,9 @@ class State:
     # each library read's outcome for delivery (see wsync.outbox): source -> {"generation", "pushed", "failed",
     # "reported"}, plus "entries" and "completeness" for Microsoft
     outbox: dict = field(default_factory=dict)
+    # Last complete TA wishlist read: account, rows (target -> title), and removals held by a title collision.
+    # Cleared on disk before any wishlist write.
+    ta_wishlist: dict = field(default_factory=dict)
 
 
 def load_state(path: Path) -> State:
@@ -93,6 +96,7 @@ def load_state(path: Path) -> State:
         ta_lists=data.get("ta_lists") or {},
         last_feed_count=data.get("last_feed_count"),
         ta_game_ids=data.get("ta_game_ids") or {},
+        ta_wishlist=data.get("ta_wishlist") or {},
         last_failure=data.get("last_failure"),
         ta_collection=data.get("ta_collection") or {},
         collection=data.get("collection") or {},

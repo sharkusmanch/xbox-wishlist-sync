@@ -1,6 +1,6 @@
 # xbox-wishlist-sync
 
-An hourly Kubernetes CronJob that mirrors an Xbox wishlist, one way, onto a Deku Deals wishlist
+A Kubernetes CronJob that mirrors an Xbox wishlist every four hours onto a Deku Deals wishlist
 and a TrueAchievements wishlist. The Xbox wishlist is never written. See `docs/design.md` for the
 design, and `docs/ta-protocol.md` / `docs/deku-protocol.md` for how each site is driven.
 
@@ -43,17 +43,23 @@ python -m wsync [--only deku|ta|collection|library|push] [--dry-run | --apply] [
   the state is saved with what the run learned, and the exit code is 1. The next run reconciles
   any write that was cut short.
 
-A run: load state, the feed and the overrides (all must be sound before any login) → read both
-wishlists → refresh Disc to Digital verdicts → match every Xbox item on each list (override, then
-the cached mapping, then search) → plan → apply adds, then updates, then removes → save state →
-report.
+Each run validates the Xbox feed and overrides, reads the Deku wishlist, and compares the desired
+TA entries with the last complete wishlist read for this account. Reordered records, feed
+timestamps and prices leave the TA comparison unchanged. Known missing titles keep their individual
+retry dates. If a retry still finds no match, it needs no wishlist read.
+
+The first run establishes a TA baseline. A live run that finds a potential add or removal reads
+the current TA wishlist and plans again before writing. It saves a new snapshot after verifying
+the writes. An interrupted write or failed verification requires another complete read. A dry
+run can preview changes from the saved snapshot. Edits made directly on TA become visible at
+the next live read. The Xbox and Steam wishlist calendar feeds refresh independently.
 
 ## Configuration
 
 | Variable | Purpose |
 |----------|---------|
 | `WSYNC_FEED` | Feed file (default `/feed/wishlist.json`) |
-| `WSYNC_STATE` | State file (default `/state/state.json`). The Deku and TA session files (`deku-session`, `ta-session`, mode 600) live next to it. |
+| `WSYNC_STATE` | State file (default `/state/state.json`). Use a separate directory for each account. The Deku and TA session files (`deku-session`, `ta-session`, mode 600) live next to it. |
 | `WSYNC_OVERRIDES` | Manual match overrides, JSON (default `/config/overrides.json`) |
 | `WSYNC_FEED_MAX_AGE_HOURS` | Oldest feed accepted, by file mtime (default 6) |
 | `WSYNC_TA_READ_AFTER` | `HH:MM` (UTC): read the TA collection once a day, at the first run past this time (set it just after TA's daily purchase import); a read from before the last such time, e.g. after downtime, is redone at the next run. Unset: at most once every 24 h |
@@ -148,12 +154,9 @@ with an override).
 A lookup waits for a later run while the day's TrueAchievements request budget has no room for its 4 requests plus 10
 more kept for the TA adds and removes: no request, nothing kept, no back-off.
 
-After a failed TrueAchievements login none is tried for 24 h while the password and the session file are unchanged
-(`state.ta_login`). The TA steps stop quietly meanwhile, but only at the login: each still sends the first page request
-of its work every run, the one that finds the session not accepted (about 24 a day for the wishlist and, with both
-daily read times at 12:30, 11 each for the library and collection steps). The episode's own issue is raised once, at
-the first failure, but the login retried every 24 h fails the TrueAchievements wishlist read again while TA still
-refuses it, so a failing episode pings once a day (the runs in between exit 0). A new password, a re-seeded session
+After a failed TrueAchievements login, the login retry waits 24 h while the password and session file
+are unchanged (`state.ta_login`). A step with pending work may read a page and discover the expired
+session during that interval. A new password, a re-seeded session
 file (`ta-session` next to the state file, holding the cookies of a working browser login; see `docs/ta-protocol.md`,
 "Session") or a login that works ends it at once.
 
@@ -226,20 +229,17 @@ Microsoft licences, orders and the Store catalog -> TA -> Deku. It adds owned ga
 the collection and fixes entries with the wrong ownership; it never removes anything. Its own
 failures never affect the wishlist or Deku collection steps.
 
-**When.** One *pass* a day: the first run past `WSYNC_LIBRARY_AFTER` (UTC, default 12:30, just
-after TA's own daily purchase import, so the pass doesn't spend lookups and writes on purchases TA
-imports itself). A pass that has more to do than one run allows (page lookups, writes) goes on over
-the following hourly runs until nothing is left, and then it is complete for the day. A pass reads
-the TA collection **once**, in its first run (it needs its own read; the Deku collection step's
-cache is not used), keeps the rows in state for its later runs, and remembers which TA games it has
-already written so that re-planning never repeats a write. Microsoft is read once a pass too: the
-first run signs in and reads the licences, orders and catalog, and the later runs reuse the owned
-games it found (no sign-in), also while the pass's TA collection read waits (a held TA login, a spent
-request budget). TA's Games with Gold list is read only when the state has no copy (the
-programme ended in 2023, so the list no longer changes; to read it again, delete
-`library.lists.games-with-gold` from the state), and its EA Play list every 30 days.
+**When.** The first run past `WSYNC_LIBRARY_AFTER` (12:30 UTC by default) reads Microsoft
+licences, orders and catalog data and makes the new observation available to Game Library.
+A change to the ownership evidence, account or relevant match overrides, or unfinished or due TA
+work, triggers a TA comparison. On a settled day the Microsoft import completes with no TA requests.
+A comparison reads the collection once and keeps its rows and completed writes across runs while
+the pass has work left. During a comparison the job loads TA's Games with Gold list if it has no
+copy and refreshes its EA Play list if it is at least 30 days old.
 
-**One collection read a day.** The Deku collection step runs after the library step in the same run.
+**Sharing a collection read.** With `COLLECTION_SOURCE=game-library`, Deku collection updates read
+Game Library directly. Deployments using `COLLECTION_SOURCE=trueachievements` instead retain a
+scheduled TA source read. The Deku collection step runs after the library step in the same run.
 When the pass's first run has read the TA collection and the library starts no TA write in that run
 (any write counts, the rest of an unfinished one included, whether it completes, stops part-way,
 fails or finds nothing to post), the Deku step takes that read as its own, provided it is past the
@@ -408,10 +408,10 @@ an issue of its own and never breaks the step.
 ### TA traffic it adds
 
 Every TA request is paced 4 s plus 0-3 s of jitter after the one before, and counted against the
-day's request budget (see `docs/ta-protocol.md`, "Request budget"). A day's pass reads the Game
+day's request budget (see `docs/ta-protocol.md`, "Request budget"). A pass with TA work reads the Game
 Collection once (the collection page and one list page per 100 titles), which the Deku collection
-step reuses in a run in which the library wrote nothing to TA, and TA's
-EA Play list every 30 days (the Games with Gold list, about 5 pages, only when there's no copy). Page
+step can reuse in a run in which the library wrote nothing to TA, and refreshes TA's
+EA Play list when due (the Games with Gold list, about 5 pages, only when there's no copy). Page
 lookups: at most `WSYNC_LIBRARY_LOOKUPS` games a run (default 10) and `WSYNC_LIBRARY_LOOKUPS_PER_DAY`
 a UTC day (default 40), at most 6 addresses each. Writes: at most `WSYNC_LIBRARY_BUDGET` games a run
 (default 25), each admitted with **7 requests** of the day's budget (an add: the game page, TA's AJAX
@@ -425,8 +425,8 @@ or a day or two more: the library's share of the day's TA request budget (`WSYNC
 160, which also pays for the pass's collection read and its writes) stops a day's lookups well before
 the 240 addresses the lookup limits would allow. The results then expire spread out by product
 rather than together: found pages after 30-44 days (7-10 for products not seen at go-live, so every
-product while the step is dry), no page after 90-120 days, all under the same daily cap. A steady
-day reads the collection once plus a few re-lookups. TA withheld won/not-won data from this IP after
+product while the step is dry), no page after 90-120 days, all under the same daily cap. Only
+outstanding matches need their page lookups revisited. TA withheld won/not-won data from this IP after
 heavy automated traffic (2026-11-15), so keep these budgets.
 
 ### Rolling back
@@ -563,13 +563,15 @@ must never read as "remove everything"). If the wishlist really did shrink that 
 
 ## State
 
-`/state/state.json` keeps the last feed count (recorded only after a run that read the lists), the
+`/state/state.json` keeps the last accepted feed count, the verified TA wishlist (`ta_wishlist`), the
 last failure's digest, the day's TrueAchievements request counts (`ta_requests`), the day the "request
 budget spent" task was opened for (`ta_budget_task`), the TA login back-off (`ta_login`), the resolved productId → Deku slug / TA game (and
 DLC) ids, the TrueAchievements lookups that found nothing to add (kept until due) and the failed
 ones' back-offs (all under the productId in `mapping`: `ta_miss` with its key and check time, and
 `ta_backoff`),
-TA game ids for DLC rows, the TrueAchievements Disc to Digital lists (a week, tried again after 24 h when a refresh fails with no copy) and XCT.live
+TA game ids for DLC rows, the TrueAchievements Disc to Digital lists and the inputs checked against them. A new
+eligible game, a renamed title or changed XCT evidence can trigger a refresh of lists at least a week old.
+A failed refresh remains pending. The state also keeps XCT.live
 answers (7 days; at most 10 lookups a run, oldest attempt first), and for the collection step the
 last TrueAchievements collection read (its own, or the library step's from the same run with that read's time; until the next `WSYNC_TA_READ_AFTER` time, or 24 h) and each owned game's Deku outcome (`matched`,
 `added`, `found` = dry-run match, `none` = retried after 7 days, `adding` / `partial` = an add
@@ -581,6 +583,7 @@ on Deku first.
 
 The **library step**'s state lives under `library` in the same file. Don't delete it whole; by key:
 
+- Removing `comparison` requests a fresh TA comparison on the next daily Microsoft pass.
 - **Safe cache resets:** `pages` (the cached page lookups and failed-lookup stamps: looked up
   again, within the lookup limits), `lists` (TA's Games with Gold / EA Play lists: read again; deleting
   `lists.games-with-gold` is the only way the frozen Games with Gold list is read again), `pass` (today's pass: the TA

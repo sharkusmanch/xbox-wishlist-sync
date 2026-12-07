@@ -53,8 +53,11 @@ def _lists(lib: dict, plan, rows):
         if _key(g) not in now and _key(g) in stored:
             now[_key(g)] = stored[_key(g)]
     lib["listed"] = now
-    out = tuple(sorted(item for e in now.values() for item in e[kind]) for kind in ("add", "fix", "check"))
-    return out
+    return _listed(now)
+
+
+def _listed(by_game: dict) -> tuple:
+    return tuple(sorted(item for e in by_game.values() for item in e[kind]) for kind in ("add", "fix", "check"))
 
 
 def _signature(*parts) -> str:
@@ -129,8 +132,9 @@ def _task(run, key: str, title: str, body: str | None) -> bool | None:
         return None
 
 
-def report_plan(run, res, lib: dict, plan, rows: list) -> None:
-    lists = _lists(lib, plan, {r.ta_id: r for r in rows})
+def report_plan(run, res, lib: dict, plan, rows: list | None) -> None:
+    """Publish the comparison, reusing its saved report entries when no new TA read was needed."""
+    lists = _listed(lib["listed"]) if rows is None else _lists(lib, plan, {r.ta_id: r for r in rows})
     if res.dry_run:
         _dry(run, res, lib, plan, lists)
     else:

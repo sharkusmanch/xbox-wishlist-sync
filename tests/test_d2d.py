@@ -8,7 +8,7 @@ import pytest
 
 from wsync import d2d
 from wsync.feed import XboxItem
-from wsync.state import State
+from wsync.state import State, load_state, save_state
 
 FIX = Path(__file__).parent / "fixtures"
 NOW = datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc)
@@ -601,7 +601,7 @@ def test_refresh_logs_outcome_counts(caplog, monkeypatch):
     assert "hit 1, unlisted 1, incomplete 1, error 1, deferred 2" in caplog.text
 
 
-# ---------------------------------------------------------------- weekly refresh with back-off
+# ---------------------------------------------------------------- demand for TA lists and retry back-off
 
 
 class _Broken:
@@ -614,14 +614,107 @@ class _Broken:
         raise self.exc
 
 
-def test_lists_refresh_weekly():
-    assert d2d.TA_TTL == timedelta(days=7)
+def test_new_game_uses_fresh_lists_or_refreshes_an_aged_copy():
     state = fresh_state(age=timedelta(days=6))
     d2d.refresh_verdicts([item("A", "X")], state, never_fetch(), FakeXct({}), NOW)
     stale = fresh_state(age=timedelta(days=8))
     fetch = FakeFetch(build_pages())
     d2d.refresh_verdicts([item("A", "X")], stale, fetch, FakeXct({}), NOW)
     assert fetch.urls
+
+
+def test_same_games_in_a_reordered_feed_still_use_the_aged_lists():
+    state = State()
+    items = [item("A", "Y Game 3"), item("B", "N Game 2")]
+    first = FakeFetch(build_pages())
+    assert d2d.refresh_verdicts(items, state, first, FakeXct({}), NOW) == {"A": "yes", "B": "no"}
+    assert first.urls
+
+    later = NOW + timedelta(days=15)
+    rewritten = [XboxItem("B", "N Game 2", "bundle", "", ("pc", "xbox")), item("A", "Y GAME 3™")]
+    ta, xct = FakeFetch(build_pages()), FakeXct({})
+    assert d2d.refresh_verdicts(rewritten, state, ta, xct, later) == {"A": "yes", "B": "no"}
+    assert ta.urls == []
+    assert len(xct.calls) == 2
+    assert state.ta_lists["fetched"] == NOW.isoformat()
+
+
+@pytest.mark.parametrize("items", [[], [item("X", "Addon", "durable")]])
+def test_no_eligible_games_needs_no_copy_or_requests(items):
+    state = State()
+    ta, xct = FakeFetch(build_pages()), FakeXct({})
+    assert d2d.refresh_verdicts(items, state, ta, xct, NOW) == {i.product_id: None for i in items}
+    assert ta.urls == [] and xct.calls == []
+
+
+def test_removal_only_uses_the_copy_and_returning_game_checks_the_aged_lists():
+    state = fresh_state(yes=("Keep",), no=())
+    keep, removed = item("A", "Keep"), item("B", "Y Game 3")
+    d2d.refresh_verdicts([keep, removed], state, never_fetch(), FakeXct({}), NOW)
+    later = NOW + timedelta(days=8)
+    ta = FakeFetch(build_pages())
+    assert d2d.refresh_verdicts([keep], state, ta, FakeXct({}), later) == {"A": "yes"}
+    assert ta.urls == []
+    assert d2d.refresh_verdicts([keep, removed], state, ta, FakeXct({}), later) == {"A": None, "B": "yes"}
+    assert ta.urls
+
+
+def test_new_title_for_the_same_product_uses_its_own_xct_answer_and_the_fresh_ta_copy():
+    state = fresh_state(yes=(), no=())
+    assert d2d.refresh_verdicts([item("A", "Alan Wake 2")], state, never_fetch(), FakeXct(), NOW) == {"A": "yes"}
+    ta = FakeFetch(build_pages())
+    renamed = [item("A", "Foo")]
+    assert d2d.refresh_verdicts(renamed, state, ta, one_query([row("Foo", "no")]), NOW) == {"A": "no"}
+    later = NOW + timedelta(days=9)
+    assert d2d.refresh_verdicts(renamed, state, ta, one_query([row("Foo", "no")]), later) == {"A": "no"}
+    assert ta.urls == []
+
+
+@pytest.mark.parametrize("next_xct", [
+    one_query([row("Foo", "retest")]),  # still disputed
+    FakeXct({"Foo": {"rows": [], "rebuilding": True}}),
+    FakeXct(raises=OSError("offline")),
+])
+def test_equivalent_or_incomplete_xct_check_uses_aged_ta_lists(next_xct):
+    state = fresh_state(yes=(), no=())
+    games = [item("A", "Foo")]
+    d2d.refresh_verdicts(games, state, never_fetch(), one_query([row("Foo", "unconfirmed")]), NOW)
+    ta = FakeFetch(build_pages())
+    assert d2d.refresh_verdicts(games, state, ta, next_xct, NOW + timedelta(days=8)) == {"A": "disputed"}
+    assert ta.urls == []
+
+
+def test_changed_xct_answer_retries_a_failed_ta_refresh_after_backoff(tmp_path):
+    state = fresh_state(yes=("Foo",), no=())
+    games = [item("A", "Foo")]
+    d2d.refresh_verdicts(games, state, never_fetch(), one_query([row("Foo", "yes")]), NOW)
+    later = NOW + timedelta(days=8)
+    ta, revised = _Broken(), one_query([row("Foo", "no")])
+    assert d2d.refresh_verdicts(games, state, ta, revised, later) == {"A": "disputed"}
+    assert ta.calls == 1
+    path = tmp_path / "state.json"
+    save_state(path, state)
+    state = load_state(path)
+    retry = FakeFetch(build_pages())
+    assert d2d.refresh_verdicts(games, state, retry, never_http, later + timedelta(days=6)) == {"A": "disputed"}
+    assert retry.urls == []
+    assert d2d.refresh_verdicts(games, state, retry, revised, later + timedelta(days=7)) == {"A": "no"}
+    assert retry.urls
+    retry.urls.clear()
+    assert d2d.refresh_verdicts(games, state, retry, revised, later + timedelta(days=20)) == {"A": "no"}
+    assert retry.urls == []
+
+
+def test_removed_game_no_longer_needs_its_failed_ta_refresh():
+    state = fresh_state(yes=("Keep",), no=())
+    keep = item("A", "Keep")
+    d2d.refresh_verdicts([keep], state, never_fetch(), FakeXct({}), NOW)
+    ta = _Broken()
+    d2d.refresh_verdicts([keep, item("B", "Later")], state, ta, FakeXct({}), NOW + timedelta(days=8))
+    assert ta.calls == 1
+    retry = FakeFetch(build_pages())
+    assert d2d.refresh_verdicts([keep], state, retry, FakeXct({}), NOW + timedelta(days=16)) == {"A": "yes"}
+    assert retry.urls == []
 
 
 def test_failed_refresh_with_a_copy_waits_7_days_and_serves_the_copy():
@@ -673,7 +766,10 @@ def test_a_paused_ta_serves_a_stale_copy_and_without_one_is_reraised_without_a_t
     b = _Broken(BudgetSpent("spent"))
     out = d2d.refresh_verdicts([item("A", "Yonder Quest")], state, b, FakeXct({}), NOW)
     assert out == {"A": "yes"} and b.calls == 1  # the copy's verdict
-    assert state.ta_lists == before  # untouched: no "tried" stamp
+    assert {key: state.ta_lists[key] for key in before} == before and "tried" not in state.ta_lists
+    retry = FakeFetch(build_pages())
+    d2d.refresh_verdicts([item("A", "Yonder Quest")], state, retry, never_http, NOW + timedelta(hours=1))
+    assert retry.urls
     state = State()
     with pytest.raises(BudgetSpent):
         d2d.refresh_verdicts([item("A", "X")], state, _Broken(BudgetSpent("spent")), FakeXct({}), NOW)

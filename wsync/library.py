@@ -40,6 +40,7 @@ media.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 from dataclasses import asdict, dataclass, field
@@ -108,6 +109,7 @@ class LibraryPlan:
     review: list[Review] = field(default_factory=list)  # one per game at most
     lookups: list[OwnedGame] = field(default_factory=list)  # games whose TA pages aren't looked up yet
     ok: int = 0  # games TA already has right
+    review_pages: set[str] = field(default_factory=set)  # lookup keys of hand checks that depend on page results
 
 
 @dataclass(frozen=True)
@@ -363,10 +365,10 @@ class _Planner:
             accepted = [p for p in found if accept_page(g.title, p)]
             if not accepted:
                 other = f" (found: {'; '.join(p.title for p in found)})" if found else ""
-                self._settle([_review(g, "no-page", "no TA page with this title" + other)])
+                self._settle([_review(g, "no-page", "no TA page with this title" + other)], page_game=g)
             else:
                 chosen = _choose(g, accepted, self._twin(g))
-                self._settle([chosen] if isinstance(chosen, Review) else self._land(g, chosen))
+                self._settle([chosen] if isinstance(chosen, Review) else self._land(g, chosen), page_game=g)
 
     def pinned(self, g: OwnedGame, slug: str, holder: str) -> None:
         """A game with a `library` override slug; `holder` is the product whose override gave it."""
@@ -377,9 +379,9 @@ class _Planner:
         if page is None:  # looked up: nothing at the override's address, or not its page
             other = f" (found: {'; '.join(p.title for p in found)})" if found else ""
             reason = f"the library override's TA page {slug} was not found" + other
-            self._settle([Review(holder, g.title, "override", reason)])
+            self._settle([Review(holder, g.title, "override", reason)], page_game=g)
         else:
-            self._settle(self._land(g, [page]))
+            self._settle(self._land(g, [page]), page_game=g)
 
     def _twin(self, g: OwnedGame) -> bool:
         return g.source == "orders" and g.key in self.collections
@@ -418,11 +420,13 @@ class _Planner:
         owner = GWG if g.acquisition == "free" and page.id in self.gwg else OWNED
         return Action("add", g, page.id, page.slug, page.title, (("ownership", owner), ("media", DIGITAL)))
 
-    def _settle(self, outcomes: list[Action | Review | None]) -> None:
+    def _settle(self, outcomes: list[Action | Review | None], *, page_game: OwnedGame | None = None) -> None:
         """One game's outcomes: its review if it has one (and then no write), else its writes, else it's ok."""
         review = next((o for o in outcomes if isinstance(o, Review)), None)
         if review is not None:
             self.plan.review.append(review)
+            if page_game is not None:
+                self.plan.review_pages.add(lookup_key(page_game))
             return
         acts = [o for o in outcomes if o is not None]
         if not acts:
@@ -430,6 +434,12 @@ class _Planner:
         for a in acts:  # one action per TA game: an add over a fix, Owned over Games with Gold
             if a.ta_id not in self.actions or _strength(a) > _strength(self.actions[a.ta_id]):
                 self.actions[a.ta_id] = a
+
+
+def _planning_games(games: list[OwnedGame], overrides: dict) -> tuple[list[tuple[OwnedGame, str | None]], set[str]]:
+    # A skipped Collections licence can still disambiguate an orders-only Xbox 360 game with the same key.
+    todo = [(g, ov) for g in games if (ov := override_for(g, overrides)) != SKIP]
+    return todo, {g.key for g in games if g.source == "collections"}
 
 
 def plan_library(games: list[OwnedGame], ta_rows: list[OwnedRow], pages: dict[str, list[TAGame] | None],
@@ -440,9 +450,8 @@ def plan_library(games: list[OwnedGame], ta_rows: list[OwnedRow], pages: dict[st
     them (no key, or None) is not looked up yet and goes to `lookups`, an empty list means no TA page.
     `overrides` is the `library` section; `gwg` and `ea_play` are the TA game ids on TA's Games with Gold and
     EA Play lists."""
-    games = list(games)
-    p = _Planner(ta_rows, pages, gwg, ea_play, {g.key for g in games if g.source == "collections"})
-    todo = [(g, ov) for g in games if (ov := override_for(g, overrides)) != SKIP]
+    todo, collections = _planning_games(list(games), overrides)
+    p = _Planner(ta_rows, pages, gwg, ea_play, collections)
     matches = iter(reconcile([g for g, ov in todo if not ov], ta_rows))
     for g, ov in todo:
         if ov:
@@ -536,12 +545,71 @@ def _known_size(state) -> int | None:
 
 
 def _first_unit(lib: dict, state, today: str) -> int:
-    """The TA requests the step needs room for to start: today's collection read (pages + 2) until the day's pass has
-    made it, so no sign-in or list read happens for a pass that couldn't read the collection; then one."""
+    """Admit the first TA request only with room for the collection read (pages + 2), or one after today's read."""
     stored = lib.get("pass")
     if isinstance(stored, dict) and stored.get("day") == today and isinstance(stored.get("rows"), list):
         return 1
     return read_requests(_known_size(state))
+
+
+def _select_write_account(lib: dict, microsoft: str | None, gamertag: str) -> str | None:
+    """Keep unfinished writes with their source and target accounts, including when switching back to them."""
+    if not microsoft:
+        return None
+    account = hashlib.sha256(f"{microsoft}/{gamertag.strip().casefold()}".encode()).hexdigest()
+    previous = lib.get("write_account")
+    if previous != account:
+        parked = lib.get("other_writes", {})
+        if previous and lib.get("writing"):
+            parked[previous] = lib.pop("writing")
+        if account in parked:
+            lib["writing"] = parked.pop(account)
+        if parked:
+            lib["other_writes"] = parked
+        else:
+            lib.pop("other_writes", None)
+        lib["write_account"] = account
+    return account
+
+
+def _comparison_key(account: str | None, dry: bool, games: list[OwnedGame], overrides: dict) -> str | None:
+    """The accounts, mode and planner inputs. Source observation times and unrelated overrides don't affect them."""
+    if not account:  # an older pass can finish without a checkpoint
+        return None
+    todo, collections = _planning_games(sorted(games, key=lookup_key), overrides)
+    inputs = []
+    for game, override in todo:
+        item = asdict(game)
+        del item["acquired"]  # only orders outstanding lookups; their schedule is checked independently
+        if override:
+            holder = next(pid for pid in game.pids if overrides.get(pid, {}).get("ta") == override)
+            item["override"] = [holder, override]
+        elif _last_gen_ok(game):
+            item["collections_twin"] = game.key in collections
+        inputs.append(item)
+    data = [account, dry, inputs]
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _can_reuse(lib: dict, key: str | None, games: list[OwnedGame], overrides: dict, now: datetime, dry: bool) -> bool:
+    """A completed comparison still covers this source and all its unresolved page results remain current."""
+    compared = lib.get("comparison")
+    if not key or not isinstance(compared, dict) or compared.get("inputs") != key or (lib.get("writing") and not dry):
+        return False
+    # A comparison of just the positively observed licences does not establish a full-account baseline.
+    if lib["pass"].get("exhausted") and not compared.get("exhausted"):
+        return False
+    watched = compared.get("pages")
+    if not (isinstance(watched, list) and isinstance(compared.get("ok"), int) and isinstance(lib.get("listed"), dict)):
+        return False
+    lists = lib.get("lists") or {}
+    if any(not isinstance((lists.get(slug) or {}).get("ids"), list) for slug in LIST_REFRESH):
+        return False  # a deliberately cleared list also invalidates the comparison
+    if compared.get("retry_list") and not _within(lists[EA_LIST].get("tried"), now, LIST_RETRY):
+        return False
+    keys = set(watched)
+    needed = [g for g in games if lookup_key(g) in keys]
+    return keys <= _cached_pages(lib, needed, overrides, now).keys()
 
 
 def _name(g: OwnedGame) -> str:
@@ -568,9 +636,10 @@ def run_library_step(run, ta, http, state, overrides: dict[str, dict], now: date
     and `library_wrote` (a TA write started in this run, `_Writer`) for the Deku collection step. `ta` is the TAClient,
     `http` the Microsoft transport, `overrides` the `library` section.
 
-    Once a day, at the first run past `cfg.library_after` (UTC), a pass: sign in; read the licences, orders and
-    catalog; TA's subscription lists (Games with Gold once, EA Play every 30 days) and the TA collection; plan; look
-    up pages; plan again; write (live): unfinished writes first, then the plan's. A pass that doesn't finish (lookups
+    Once a day, at the first run past `cfg.library_after` (UTC), sign in and read the licences, orders and catalog.
+    A changed ownership input, due page lookup or unfinished TA work starts a comparison: read TA's subscription
+    lists (Games with Gold once, EA Play refreshed after 30 days) and the TA collection, plan, look up pages, plan
+    again and write (live): unfinished writes first, then the plan's. A pass that doesn't finish (lookups
     or writes left, a stop, a failed write) goes on at the next run, with the TA collection its first run read and
     without the writes it has made; the owned games are kept from its first Microsoft read, also when its TA reads
     have to wait, so a pass signs in once. A failed Microsoft or TA read is an issue; the runs within 6 h of it make
@@ -580,10 +649,9 @@ def run_library_step(run, ta, http, state, overrides: dict[str, dict], now: date
     at a game's address does (its QUIET_STOPS-th time at that game is that game's lookup error). Other exceptions
     propagate.
 
-    The day's TA request budget: the step starts only with room for its first unit (`_first_unit`), and admits a
-    collection read with its pages + 2, a page lookup with its addresses and a write with WRITE_REQUESTS
-    (`run.ta_admit`). A unit without room,
-    or held-back TA requests met on the way (`TAPaused`), stop the step's TA work quietly and stamp nothing: no failed
+    The day's TA request budget applies after Microsoft is read. Admit a collection read with its pages + 2, a page
+    lookup with its addresses and a write with WRITE_REQUESTS (`run.ta_admit`). A unit without room, or held-back
+    TA requests met on the way (`TAPaused`), stop the step's TA work quietly and stamp nothing: no failed
     read (no back-off), no list `tried`, no lookup failure or quiet stop against a game, and the lookup it stopped
     doesn't count toward the day's cap. The pass goes on at a later run with room.
     """
@@ -605,7 +673,9 @@ def run_library_step(run, ta, http, state, overrides: dict[str, dict], now: date
         res.stopped = "write deadline"
         run.say("library: pass not started, past the write deadline; next run", logging.WARNING)
         return res
-    if _backing_off(run, lib, now, res):
+    failed = lib.get("failed") or {}
+    ta_backoff = isinstance(failed, dict) and failed.get("source") == "ta"
+    if not ta_backoff and _backing_off(run, lib, now, res):
         return res
     had_signin = "signin_failed" in lib  # one ping per failure episode: only when this run starts it
     seed = hashlib.sha256(run.cfg.xbox_refresh_token.encode()).hexdigest()  # never the value itself
@@ -616,14 +686,31 @@ def run_library_step(run, ta, http, state, overrides: dict[str, dict], now: date
                 "next run once XBOX_REFRESH_TOKEN changes", logging.WARNING)
         library_report.signin_failed(run, lib, new=False)
         return res
-    need = _first_unit(lib, state, today)
-    if not run.ta_admit(need):
-        res.stopped = "TrueAchievements request budget"
-        run.say(f"library: no room left in the day's TrueAchievements request budget for the library step ({need} "
-                "requests); the pass goes on at a later run", logging.WARNING)
-        return res
+    source = "microsoft"
     try:
         games = _owned(run, http, state, lib, today, now)
+        source = "ta"
+        if ta_backoff and _backing_off(run, lib, now, res):
+            return res
+        stored = lib["pass"]
+        account = _select_write_account(lib, stored.get("ms_account"), run.cfg.ta_gamertag)
+        key = _comparison_key(account, res.dry_run, games, overrides) if type(stored.get("exhausted")) is bool else None
+        if _can_reuse(lib, key, games, overrides, now, res.dry_run):
+            lib.pop("failed", None)
+            run.say("library: observed Microsoft ownership unchanged and no TA work due; reusing the comparison")
+            library_report.report_plan(run, res, lib, LibraryPlan(ok=lib["comparison"]["ok"]), None)
+            return _end(run, res, lib, today)
+        lib.pop("comparison", None)  # a failed read or interrupted pass cannot inherit a completed comparison
+        if stored.get("inputs") != key or ("inputs" not in stored and not res.dry_run):
+            stored.pop("rows", None)  # changed inputs or an unbound legacy pass: observe before any live write
+            stored.pop("done", None)
+        stored["inputs"] = key
+        need = _first_unit(lib, state, today)
+        if not run.ta_admit(need):
+            res.stopped = "TrueAchievements request budget"
+            run.say(f"library: no room left in the day's TrueAchievements request budget for the library step ({need} "
+                    "requests); the pass goes on at a later run", logging.WARNING)
+            return res
         gwg, ea_play = _lists(run, ta, lib, now)
         rows = _pass_rows(run, ta, state, lib, today, now, read_requests(_known_size(state)))
     except TAPaused as e:  # a TA read held back: nothing planned or written, nothing stamped (the owned games kept)
@@ -640,7 +727,7 @@ def run_library_step(run, ta, http, state, overrides: dict[str, dict], now: date
         return res
     except _ReadFailed as e:
         text = run.scrub(str(e))
-        lib["failed"] = {"at": now.isoformat(), "issue": text}
+        lib["failed"] = {"at": now.isoformat(), "issue": text, "source": source}
         res.stopped = "read failed"
         run.issue(text)
         return res
@@ -661,7 +748,15 @@ def run_library_step(run, ta, http, state, overrides: dict[str, dict], now: date
     elif lib.get("writing"):
         run.say(f"library: {len(lib['writing'])} unfinished TA writes wait for a live run")
     library_report.report_plan(run, res, lib, plan, rows)
-    return _end(run, res, lib, today)
+    _end(run, res, lib, today)
+    retry = plan.lookups or stored.get("retry_write") or (lib.get("writing") and not res.dry_run)
+    if res.complete and key and not retry:
+        watched = set(plan.review_pages)
+        if res.dry_run:
+            watched.update(lookup_key(a.game) for a in plan.actions if a.slug)
+        lib["comparison"] = {"inputs": key, "pages": sorted(watched), "ok": plan.ok, "exhausted": stored["exhausted"],
+                             "retry_list": not _within(lib["lists"][EA_LIST].get("fetched"), now, LIST_REFRESH[EA_LIST])}
+    return res
 
 
 def _backing_off(run, lib: dict, now: datetime, res: LibraryResult) -> bool:
@@ -710,7 +805,8 @@ def _owned(run, http, state, lib: dict, today: str, now: datetime) -> list[Owned
     accounting, or the stage and exception type it failed at. The owned games read back from the pass state record
     nothing: that read was recorded when it was made."""
     stored = lib.get("pass")
-    if isinstance(stored, dict) and stored.get("day") == today:
+    if (isinstance(stored, dict) and stored.get("day") == today
+            and (run.library_dry or ("ms_account" in stored and "exhausted" in stored))):
         games = _stored_games(stored.get("owned"))
         if games is not None:
             library_report.signin_ok(run, lib)
@@ -744,6 +840,8 @@ def _owned(run, http, state, lib: dict, today: str, now: datetime) -> list[Owned
     run.say(f"library: Microsoft: {len(items)} licences, {len(orders)} orders, {len(catalog)} catalog products; "
             f"{len(games)} games owned")
     _keep_owned(lib, today, games)
+    lib["pass"]["ms_account"] = hashlib.sha256(s.xuid.encode()).hexdigest() if s.xuid else None
+    lib["pass"]["exhausted"] = licences.exhausted
     return games
 
 
@@ -870,11 +968,7 @@ def _pass_rows(run, ta, state, lib: dict, today: str, now: datetime, cost: int) 
         outbox.read_failed(state, outbox.TA, now.isoformat(), "collection-read", "ReadFailed")
         raise _ReadFailed(f"library step: TrueAchievements collection read failed, no library writes this run: "
                           f"{_err(e)}; retried after 6 h") from None
-    lib["pass"] = {"day": today, "rows": [asdict(r) for r in rows], "done": []}
-    if isinstance(stored, dict) and stored.get("day") == today and isinstance(stored.get("owned"), list):
-        lib["pass"]["owned"] = stored["owned"]  # kept by `_owned` before the read: no Microsoft read in later runs
-    if isinstance(stored, dict) and isinstance(stored.get("quiet"), dict) and stored["quiet"]:
-        lib["pass"]["quiet"] = dict(stored["quiet"])  # they count across passes until the game's lookup is done
+    stored.update(rows=[asdict(r) for r in rows], done=[])  # keep today's Microsoft read and pass budgets
     run.library_read = (now, rows)
     run.say(f"library: read the TrueAchievements collection ({len(rows)} titles)")
     return rows
@@ -1291,6 +1385,7 @@ class _Writer:
     def _left_alone(self, key: str, game_id: int, why: str) -> None:
         self.writing.pop(key, None)
         self._done(game_id)
+        self._pass()["retry_write"] = True  # tomorrow's observation can replan the entry that changed under us
         self.run.say(f"library: {why}", logging.WARNING)
 
     def _failed(self, key: str, entry: dict, game_id, e: Exception) -> bool:
@@ -1299,6 +1394,7 @@ class _Writer:
         last successful write: then nothing more is written in this pass."""
         run, res = self.run, self.res
         self._done(game_id)
+        self._pass()["retry_write"] = True
         res.failed.append(str(entry.get("title")))
         if _reached(entry):
             entry["tried"] = self.today

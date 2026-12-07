@@ -178,11 +178,214 @@ def test_the_pass_runs_once_a_day_after_library_after(tmp_path, caplog):
     h.now = NOW.replace(hour=11, minute=7) + DAY
     assert h.run() == 0 and len(h.xbox.calls) == microsoft
     h.now = NOW.replace(hour=12, minute=7) + DAY
-    assert h.run() == 0 and len(h.xbox.calls) > microsoft and h.ta.collection_calls == 2
+    assert h.run() == 0 and len(h.xbox.calls) > microsoft and h.ta.collection_calls == 1
     assert library_state(h)["last_pass"] == "2026-11-02"
     h.cfg.library_after = dtime(14, 0)
     h.now = NOW.replace(hour=13, minute=7) + 2 * DAY
-    assert h.run() == 0 and h.ta.collection_calls == 2
+    assert h.run() == 0 and h.ta.collection_calls == 1
+
+
+def test_a_purchase_wakes_the_ta_comparison_once_while_microsoft_stays_daily(tmp_path):
+    h = library_only(tmp_path, dry=False)
+    h.xbox.own(pid(1), "Example First")
+    h.ta.owned_rows = [OwnedRow(501, "Example First", SX, "Owned", "Digital")]
+    assert h.run() == 0 and h.ta.collection_calls == 1
+    for day in (1, 2):
+        h.now = NOW + day * DAY
+        h.ta.calls.clear()
+        assert h.run() == 0 and h.ta.calls == []
+        assert load_state(h.cfg.state).outbox["xbox-microsoft"]["generation"] == h.now.isoformat()
+
+    h.xbox.own(pid(2), "Example Second")
+    h.ta.pages["Example-Second"] = page(502, "Example Second")
+    h.now += DAY
+    assert h.run() == 0
+    assert h.ta.calls[0] == ("collection",) and written(h) == [502]
+    assert len(h.xbox.refreshed_with) == 4
+
+    for days in (1, 12, 35):  # the fulfilled add no longer needs a weekly page lookup or a monthly list refresh
+        h.now = NOW + (3 + days) * DAY
+        h.ta.calls.clear()
+        assert h.run() == 0 and h.ta.calls == []
+        assert load_state(h.cfg.state).outbox["xbox-microsoft"]["generation"] == h.now.isoformat()
+    assert len(h.xbox.refreshed_with) == 7
+
+
+def test_an_unchanged_purchase_retries_after_a_write_failed_in_an_earlier_run(tmp_path):
+    h = library_only(tmp_path, dry=False)
+    h.xbox.own(pid(1), "Example First")
+    h.ta.owned_rows = [wrong(501, "Example First")]
+    h.ta.fail_set[(501, "ownership")] = TAError("temporary refusal")
+    assert h.run() == 1
+    h.now += H
+    assert h.run() == 0 and not written(h)  # this pass already tried
+    h.ta.fail_set.clear()
+    h.ta.calls.clear()
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls[0] == ("collection",) and written(h) == [501]
+    h.ta.calls.clear()
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls == []
+
+
+def test_dry_plan_retries_its_report_offline_then_live_reads_before_writing(tmp_path):
+    h = library_only(tmp_path)
+    h.xbox.own(pid(1), "Example First")
+    h.ta.owned_rows = [wrong(501, "Example First")]
+    report = h.reporter.library_task
+
+    def unavailable(*args):
+        raise RuntimeError("task service unavailable")
+
+    h.reporter.library_task = unavailable
+    assert h.run() == 1 and not h.ta.writes
+    h.reporter.library_task = report
+    h.ta.calls.clear()
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls == []
+    assert "Example First: No longer have, no media -> Owned, Digital" in tasks(h, "library-review:dry-run")[-1]
+    h.cfg.dry_run = h.cfg.library_dry_run = False
+    h.ta.owned_rows = [wrong(501, "Example First", media="Disc")]  # changed on TA since the dry plan
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls[0] == ("collection",)
+    assert h.ta.writes == [("gc-set", 501, "ownership", "Owned")]
+
+
+def test_unresolved_page_waits_for_its_expiry_then_can_add_the_newly_available_game(tmp_path):
+    h = library_only(tmp_path, dry=False)
+    h.xbox.own(pid(1), "Example New")
+    assert h.run() == 0 and looked_up(h.ta.calls) == ["Example-New"]
+    h.ta.pages["Example-New"] = page(501, "Example New")
+    h.ta.calls.clear()
+    h.now += 89 * DAY  # no-page entries are valid for 90–120 days
+    assert h.run() == 0 and h.ta.calls == []
+    h.now = NOW + 121 * DAY
+    assert h.run() == 0 and looked_up(h.ta.calls) == ["Example-New"] and written(h) == [501]
+
+
+def test_new_purchase_evidence_wakes_a_previously_uncertain_subscription_fix(tmp_path):
+    h = library_only(tmp_path, dry=False)
+    h.xbox.own(pid(1), "Example First")
+    order = h.xbox.orders.pop()
+    h.ta.owned_rows = [wrong(501, "Example First", ownership="Xbox Game Pass Ultimate")]
+    assert h.run() == 0 and not h.ta.writes
+    h.ta.calls.clear()
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls == []
+    h.xbox.orders.append(order)
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls[0] == ("collection",) and written(h) == [501]
+
+
+@pytest.mark.parametrize("account", ["microsoft", "trueachievements"])
+def test_changing_the_account_compares_the_same_purchases_afresh(tmp_path, monkeypatch, account):
+    h = library_only(tmp_path, dry=False)
+    h.xbox.own(pid(1), "Example First")
+    h.ta.owned_rows = [OwnedRow(501, "Example First", SX, "Owned", "Digital")]
+    assert h.run() == 0
+    h.ta.calls.clear()
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls == []
+    if account == "microsoft":
+        monkeypatch.setitem(globals(), "XUID", "2533270000005555")
+    else:
+        h.cfg.ta_gamertag = "Example Other Gamer"
+    h.ta.owned_rows = [wrong(501, "Example First")]
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls[0] == ("collection",) and written(h) == [501]
+
+
+def test_only_relevant_catalog_or_override_changes_wake_the_library(tmp_path):
+    h = library_only(tmp_path, dry=False)
+    h.xbox.own(pid(1), "Example First", gen=("ConsoleGen9",))
+    h.ta.pages["Example-First"] = page(501, "Example First", ONE)
+    assert h.run() == 0 and not h.ta.writes
+    h.ta.calls.clear()
+    h.cfg.overrides.write_text(json.dumps({"library": {pid(99): {"ta": "Other"}}}))
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls == []
+    h.xbox.products[pid(1)]["Properties"]["XboxConsoleGenOptimized"] = ["ConsoleGen8"]
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls[0] == ("collection",) and written(h) == [501]
+
+
+def test_an_acquisition_timestamp_correction_only_affects_lookup_order(tmp_path):
+    h = library_only(tmp_path, dry=False)
+    h.xbox.own(pid(1), "Example First")
+    h.ta.owned_rows = [OwnedRow(501, "Example First", SX, "Owned", "Digital")]
+    assert h.run() == 0
+    h.xbox.licences[0]["acquiredDate"] = h.xbox.orders[0]["orderPlacedDate"] = "2025-03-02T00:00:00Z"
+    h.ta.calls.clear()
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls == []
+    entry = load_state(h.cfg.state).outbox["xbox-microsoft"]["entries"][0]
+    assert entry["fields"]["acquired"] == "2025-03-02T00:00:00+00:00"
+
+
+def test_an_unrelated_skipped_purchase_only_updates_the_microsoft_source(tmp_path):
+    h = library_only(tmp_path, dry=False, overrides={"library": {pid(2): {"ta": "skip"}}})
+    h.xbox.own(pid(1), "Example First")
+    h.ta.owned_rows = [OwnedRow(501, "Example First", SX, "Owned", "Digital")]
+    assert h.run() == 0
+    h.xbox.own(pid(2), "Example Skipped")
+    h.ta.calls.clear()
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls == []
+    assert len(load_state(h.cfg.state).outbox["xbox-microsoft"]["entries"]) == 2
+
+
+def test_a_skipped_console_licence_still_disambiguates_an_orders_only_game(tmp_path):
+    h = library_only(tmp_path, overrides={"library": {pid(2): {"ta": "skip"}}})
+    h.xbox.own(pid(1), "Example First", gen=("ConsoleGen8",))
+    h.xbox.licences.clear()  # only the Store order supports the possible Xbox 360 purchase
+    h.ta.pages["Example-First"] = page(501, "Example First", "Xbox 360")
+    assert h.run() == 0 and "would add 1" in tasks(h, "library-review:dry-run")[-1]
+    h.xbox.own(pid(2), "Example First")
+    h.ta.calls.clear()
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls == [("collection",)]
+    review = tasks(h, "library-review:dry-run")[-1]
+    assert "would add 0" in review and "Collections licence has the same game" in review
+
+
+def test_yesterdays_ta_failure_does_not_hold_todays_microsoft_read(tmp_path):
+    h = library_only(tmp_path, dry=False, library_after=dtime(0))
+    h.xbox.own(pid(1), "Example First")
+    h.ta.fail_collection = IncompleteRead("incomplete collection")
+    h.now = NOW.replace(hour=23)
+    assert h.run() == 1 and h.ta.collection_calls == 1
+    h.xbox.own(pid(2), "Example Second")
+    h.now += 2 * H
+    assert h.run() == 0 and h.ta.collection_calls == 1
+    microsoft = load_state(h.cfg.state).outbox["xbox-microsoft"]
+    assert microsoft["generation"] == h.now.isoformat() and len(microsoft["entries"]) == 2
+    h.ta.fail_collection = None
+    h.ta.owned_rows = [wrong(501, "Example First"), wrong(502, "Example Second")]
+    h.now += 4 * H
+    assert h.run() == 0 and written(h) == [501, 502]
+    assert len(h.xbox.refreshed_with) == 2
+
+
+def test_an_unfinished_write_waits_for_its_accounts_to_return(tmp_path):
+    h = library_only(tmp_path, dry=False)
+    h.xbox.own(pid(1), "Example First")
+    h.ta.pages["Example-First"] = page(501, "Example First")
+    h.ta.fail_set[(501, "media")] = BudgetSpent("no requests left")
+    assert h.run() == 0 and library_state(h)["writing"]["501"]["added"]
+    original_tag, original_rows = h.cfg.ta_gamertag, h.ta.owned_rows
+    h.cfg.ta_gamertag = "Other Example Gamer"
+    h.ta.owned_rows = [OwnedRow(501, "Example First", SX, "Owned", "")]
+    h.ta.fail_set.clear()
+    h.ta.writes.clear()
+    h.now += DAY
+    assert h.run() == 0 and h.ta.writes == []  # this account already owns the game
+    h.ta.calls.clear()
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls == []
+    h.cfg.ta_gamertag, h.ta.owned_rows = original_tag, original_rows
+    h.now += DAY
+    assert h.run() == 0 and h.ta.writes == [("gc-set", 501, "media", "Digital")]
+    assert library_state(h)["writing"] == {}
 
 
 # --------------------------------------------------------------------------- dry run and writes
@@ -524,7 +727,7 @@ def test_gwg_list_read_only_without_a_copy(tmp_path):
     assert library_state(h)["lists"]["games-with-gold"] == {"fetched": h.now.isoformat(), "ids": [7, 9]}
 
 
-def test_ea_play_list_refreshes_every_30_days(tmp_path):
+def test_ea_play_list_refreshes_after_30_days_when_a_comparison_is_due(tmp_path):
     h = library_only(tmp_path)
     h.ta.list_ids = {"games-with-gold": [7], "ea-play": [8]}
     assert h.run() == 0 and ("list", "ea-play") in list_reads(h)
@@ -537,6 +740,9 @@ def test_ea_play_list_refreshes_every_30_days(tmp_path):
     assert library_state(h)["lists"]["ea-play"] == {"fetched": NOW.isoformat(), "ids": [8]}
     h.ta.calls.clear()
     h.now = NOW + 30 * DAY
+    assert h.run() == 0 and h.ta.calls == []
+    h.xbox.own(pid(1), "Example Purchase")
+    h.now += DAY
     assert h.run() == 0 and list_reads(h) == [("list", "ea-play")]
     assert library_state(h)["lists"]["ea-play"] == {"fetched": h.now.isoformat(), "ids": [8, 9]}
 
@@ -755,6 +961,21 @@ def test_a_pass_state_from_before_the_purchase_dates_is_still_reused(tmp_path):
     assert h.run() == 0
     assert h.xbox.calls == [] and looked_up(h.ta.calls) == ["Example-Seeking"]
     assert library_state(h)["last_pass"] == "2026-11-01"
+
+
+def test_a_legacy_live_pass_verifies_its_accounts_and_collection_before_a_new_write(tmp_path):
+    h = library_only(tmp_path, dry=False)
+    h.xbox.own(pid(1), "Example First")
+    old = {"key": "example first", "title": "Example First", "pids": [pid(1)], "source": "collections",
+           "acquisition": "bought", "evidence": "paid", "gen": ["ConsoleGen9"], "pc_only": False}
+    stored = {"day": "2026-11-01", "rows": [wrong(501, "Example First").__dict__], "owned": [old], "done": []}
+    save_state(h.cfg.state, State(library={"pass": stored}))
+    h.ta.owned_rows = [OwnedRow(501, "Example First", SX, "Owned", "Disc")]
+    assert h.run() == 0 and h.xbox.calls and h.ta.collection_calls == 1
+    assert not [call for call in h.ta.calls if call[0] == "gc-set"]
+    h.ta.calls.clear()
+    h.now += DAY
+    assert h.run() == 0 and h.ta.calls == []
 
 
 @pytest.mark.parametrize("error", [
@@ -1408,6 +1629,7 @@ def test_tokens_xuid_prices_and_order_ids_never_reach_the_logs(tmp_path, caplog)
     met = [SEED, "rt-rotated-1-Zp", "rt-rotated-2-Zp", "access-tok-2-Qx", "user-tok-Wk3", "xsts-live-tok-Hj",
            "xsts-store-tok-Pm", XUID, GAMERTAG]
     h.ta.fail_collection = TAError("boom " + " ".join(met))  # a failure quoting every secret that run met
+    h.xbox.own(pid(3), "Example Purchase")  # triggers a new TA comparison
     h.now += DAY
     assert h.run() == 1
     blob = caplog.text + json.dumps(h.reporter.notes) + json.dumps(library_state(h)["failed"])
@@ -1650,6 +1872,7 @@ def test_the_check_task_closes_when_empty(tmp_path):
     h.run()
     assert tasks(h, "library-check")[-1] is not None
     h.ta.owned_rows[-1] = OwnedRow(720, "Example Newcomer", SX, "Owned", "Digital")  # now it matches: settled
+    h.xbox.own(pid(21), "Example Purchase")  # the next changed source triggers the read that observes the edit
     h.now = NOW + 2 * DAY
     h.run()
     assert tasks(h, "library-check")[-1] is None and "check_sig" not in library_state(h)
@@ -1998,7 +2221,7 @@ def test_library_or_collection_share_spent_only_warns(tmp_path, caplog):
                                                "by": {"library": 160, "collection": 60}}))
     assert h.run() == 0
     assert h.ta.writes == [("add", "101"), ("add", "102"), ("remove", "999")]  # the wishlist mirror
-    assert h.xbox.calls == [] and h.ta.collection_calls == 0 and ("collection",) not in h.deku.calls
+    assert h.xbox.calls and h.ta.collection_calls == 0 and ("collection",) not in h.deku.calls
     assert h.reporter.budget_tasks == [] and not issue_notes(h)
     state = load_state(h.cfg.state)
     assert "failed" not in state.library and "last_pass" not in state.library
@@ -2009,9 +2232,7 @@ def test_library_or_collection_share_spent_only_warns(tmp_path, caplog):
     assert any("library 160/160" in m and "collection 60/60" in m for m in said)
 
 
-def test_the_library_step_starts_only_with_room_for_its_collection_read(tmp_path, caplog):
-    """Nearly the whole day's ceiling is spent by other steps: a pass that still has to read the collection doesn't
-    sign in to Microsoft or read TA's lists for a read it would have no room for."""
+def test_the_microsoft_source_stays_current_when_the_ta_read_cannot_fit(tmp_path, caplog):
     caplog.set_level(logging.INFO)
     h = library_only(tmp_path, dry=False)
     h.metered = True
@@ -2020,7 +2241,8 @@ def test_the_library_step_starts_only_with_room_for_its_collection_read(tmp_path
     save_state(h.cfg.state, State(ta_requests={"day": "2026-11-01", "total": 290,
                                                "by": {"wishlist": 50, "collection": 30, "clearance": 210}}))
     assert h.run() == 0 and not issue_notes(h)
-    assert h.xbox.calls == [] and h.ta.calls == []
+    assert h.xbox.calls and h.ta.calls == []
+    assert load_state(h.cfg.state).outbox["xbox-microsoft"]["generation"] == NOW.isoformat()
     assert any(m.startswith("library: no room") and "(20 requests)" in m for m in lines(caplog))
     assert h.reporter.budget_tasks == []  # the ceiling has room left: no budget task
 
