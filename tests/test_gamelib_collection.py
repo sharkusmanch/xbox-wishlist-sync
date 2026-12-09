@@ -423,6 +423,9 @@ def test_an_edition_without_a_deku_item_of_its_own_is_not_found(tmp_path):
     rows = [copy(7, BASE, ("xbox-one",)), copy(7, DELUXE, ("xbox-series",))]
     key = str(keys(rows)[DELUXE])
     h = harness(tmp_path, rows)
+    # Deku's search finds nothing for the edition's title: the case in which a TA row is searched again without its
+    # edition words. (The fake's loose search would otherwise return the base game and hide such a second search.)
+    h.deku.results[DELUXE] = []
     assert h.run() == 0 and owns(h) == [("own", "alpha-quest", "digital", "xbox_one")]
     assert cache(h)["-7"]["status"] == "added" and cache(h)["-7"]["title"] == BASE
     edition = cache(h)[key]
@@ -567,6 +570,23 @@ def test_each_product_row_is_built_from_its_own_copies_and_carries_the_games_dat
         ("xbox-series-x-s", "Digital", ["2020-11-10"], (34,))]
     for row in (base, deluxe):
         assert row.release_year == 2018 and row.game_dates == {"2018-01-01", "2020-11-10"} and row.game_id == 7
+
+
+def test_licences_are_not_merged_across_spellings_of_one_product(tmp_path):
+    spelled = "Alpha Quest (Xbox Series X|S)"
+    rows = [copy(7, BASE, ("xbox-one",), "disc", ta_id=12, released="2018-01-01"),
+            copy(7, spelled, ("xbox-series",), ta_id=13)]
+    (row,) = read(rows)  # one product, in two spellings: the row takes the Series copy's
+    assert (row.title, row.platform, row.media, row.released, row.legacy_ids) == (
+        spelled, "xbox-series-x-s", "Digital", None, (13,))
+    # Only the generations carrying the row's exact title license it: the One copy's licence and TA id are left out.
+    assert [(c.platform, c.media, sorted(c.dates), c.legacy_ids) for c in row.licensed] == [
+        ("xbox-series-x-s", "Digital", [], (13,))]
+    assert row.game_dates == {"2018-01-01"}  # (the game's dates still decide the release check)
+    h = harness(tmp_path, rows)
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_one"}, "2018-01-05")  # offers only the other spelling's
+    assert h.run() == 0 and not owns(h)
+    assert cache(h)["-7"]["reason"] == "alpha-quest has no eligible Xbox release"
 
 
 def test_the_release_check_stays_game_level_for_an_edition_row(tmp_path):
