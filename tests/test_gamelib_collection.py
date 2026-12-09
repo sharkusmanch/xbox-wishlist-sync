@@ -29,9 +29,9 @@ class Export:
         return self.status, self.payload
 
 
-def harness(tmp_path, rows, overrides=None):
+def harness(tmp_path, rows, overrides=None, **cfg):
     h = live(tmp_path, GAMES, [], overrides=overrides, collection_source="game-library",
-             game_library_read_token="test-read", game_library_url="http://library/")
+             game_library_read_token="test-read", game_library_url="http://library/", **cfg)
     h.gamelib = Export(rows)
     return h
 
@@ -263,3 +263,85 @@ def test_titles_without_a_platform_phrase_are_searched_as_they_are(tmp_path):
     h.deku.games["alpha-and-omega"] = ("Alpha & Omega", {"xbox_one"})
     assert h.run() == 0 and owns(h) == [("own", "alpha-and-omega", "digital", "xbox_one")]
     assert h.deku.searches == ["Alpha & Omega"]
+
+
+# --------------------------------------------------------------------------- fix round 1
+
+def _split(series_title="Alpha Quest (Xbox Series X|S)", one_title="Alpha Quest", released="2015-08-01", **kw):
+    """One game: a dated One copy and an undated Series copy whose titles differ (the row takes the Series title)."""
+    return [copy(7, one_title, ("xbox-one",), released=released, **kw), copy(7, series_title, ("xbox-series",), **kw)]
+
+
+@pytest.mark.parametrize("year", [ABSENT, 2023])
+def test_a_dated_copy_under_another_title_still_rejects_the_item(tmp_path, year):
+    h = harness(tmp_path, _split(release_year=year))
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_series", "xbox_one"}, "2023-08-01")
+    assert h.run() == 0 and not owns(h)
+    assert "2015-08-01" in cache(h)["-7"]["reason"]
+
+
+@pytest.mark.parametrize("deku_date", ["2015-08-10", None])
+def test_a_suffixed_row_whose_dated_sibling_agrees_or_deku_has_no_date_is_added(tmp_path, deku_date):
+    h = harness(tmp_path, _split())
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_series", "xbox_one"}, deku_date)
+    assert h.run() == 0 and owns(h) == [("own", "alpha-quest", "digital", "xbox_series")]
+
+
+@pytest.mark.parametrize("deku_date, added", [("2023-08-01", False), ("2021-10-07", True)])
+def test_differently_spelled_titles_of_one_game_share_their_dates(tmp_path, deku_date, added):
+    h = harness(tmp_path, _split("FARCRY 6", "Far Cry® 6", "2021-10-07"))
+    h.deku.games["farcry-6"] = ("FARCRY 6", {"xbox_series", "xbox_one"}, deku_date)
+    assert h.run() == 0
+    assert owns(h) == ([("own", "farcry-6", "digital", "xbox_series")] if added else [])
+
+
+@pytest.mark.parametrize("rows", [
+    # two copies with their own dates
+    [copy(7, "Alpha Quest", ("xbox-one",), released="2015-08-01"),
+     copy(7, "Alpha Quest", ("xbox-series",), released="2020-11-10")],
+    # one copy with two dates (ambiguous, never chosen) beside an undated copy
+    [copy(7, "Alpha Quest", ("xbox-one",), released="2015-08-01"),
+     copy(7, "Alpha Quest", ("xbox-one",), released="2020-11-10"),
+     copy(7, "Alpha Quest", ("xbox-series",))],
+])
+@pytest.mark.parametrize("deku_date, added", [("2020-11-12", True), ("2015-07-20", True), ("2018-01-01", False),
+                                              (None, True)])
+def test_several_dates_on_one_game_need_deku_to_agree_with_one(tmp_path, rows, deku_date, added):
+    h = harness(tmp_path, rows)
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_series"}, deku_date)
+    assert h.run() == 0
+    assert owns(h) == ([("own", "alpha-quest", "digital", "xbox_series")] if added else [])
+
+
+def test_an_override_wins_over_several_disagreeing_dates(tmp_path):
+    rows = [copy(7, "Alpha Quest", ("xbox-one",), released="2015-08-01"),
+            copy(7, "Alpha Quest", ("xbox-series",), released="2020-11-10")]
+    h = harness(tmp_path, rows, {"collection": {"game:7": {"deku": "alpha-quest"}}})
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_series"}, "2018-01-01")
+    assert h.run() == 0 and owns(h) == [("own", "alpha-quest", "digital", "xbox_series")]
+
+
+def test_two_games_with_equal_titles_once_the_platform_phrase_is_dropped_need_a_slug(tmp_path):
+    rows = [copy(1, "Alpha Quest", ("xbox-one",)), copy(2, "Alpha Quest (Xbox Series X|S)", ("xbox-series",))]
+    h = harness(tmp_path, rows)
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_series", "xbox_one"})
+    assert h.run() == 0 and not owns(h)
+    h.cfg.overrides.write_text('{"collection":{"game:1":{"deku":"alpha-quest"}}}')
+    assert h.run() == 0 and owns(h) == [("own", "alpha-quest", "digital", "xbox_one")]
+
+
+def test_the_search_keeps_the_store_spelling_without_the_platform_phrase(tmp_path):
+    h = harness(tmp_path, [copy(7, "Alpha & Omega™ (Xbox Series X|S)", ("xbox-series",))])
+    h.deku.games["alpha-and-omega"] = ("Alpha & Omega", {"xbox_series"})
+    assert h.run() == 0 and owns(h) == [("own", "alpha-and-omega", "digital", "xbox_series")]
+    assert h.deku.searches == ["Alpha & Omega"]
+
+
+@pytest.mark.parametrize("deku_date, added", [("2010-05-01", True), ("2021-05-01", False)])
+def test_xbox_360_library_rows_keep_their_own_check(tmp_path, deku_date, added):
+    h = harness(tmp_path, [copy(7, "Alpha Quest (Xbox 360)", ("xbox-360",), released="2010-05-01")],
+                collection_360_dry_run=False)
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_one"}, deku_date)
+    assert h.run() == 0
+    assert owns(h) == ([("own", "alpha-quest", "digital", "xbox_one")] if added else [])
+

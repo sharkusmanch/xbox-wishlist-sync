@@ -29,6 +29,9 @@ class LibraryRow(OwnedRow):
     licensed: tuple[License, ...] = ()
     # IGDB's first release year on any platform (export v0.9.0+); None when absent, null or unknown.
     release_year: int | None = None
+    # Every release date on an Xbox One/Series row of this game, whatever the row's title ("FARCRY 6" / "Far Cry® 6",
+    # "Foo" / "Foo (Xbox Series X|S)"): the writer's release check is made against all of them.
+    game_dates: frozenset[str] = frozenset()
 
 
 def _positive(value):
@@ -48,6 +51,7 @@ def read_collection(http, url, token) -> list[LibraryRow]:
     copies = defaultdict(list)
     associations = defaultdict(set)
     years = defaultdict(set)
+    game_dates = defaultdict(set)
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("invalid Game Library collection row")
@@ -66,6 +70,8 @@ def read_collection(http, url, token) -> list[LibraryRow]:
             raise ValueError("invalid Game Library collection row")
         years[gid].add(year)
         for platform in platforms:
+            if released and platform in ("xbox-one", "xbox-series"):
+                game_dates[gid].add(released)
             if ta_id:
                 associations[ta_id].add((gid, title, platform))
             copies[gid].append((platform, fmt, title, released, ta_id))
@@ -86,7 +92,8 @@ def read_collection(http, url, token) -> list[LibraryRow]:
         first = licensed[0]
         released = next(iter(first.dates)) if len(first.dates) == 1 else None
         output.append(LibraryRow(-gid, title, first.platform, "Owned", first.media, released,
-                                 first.legacy_ids, tuple(licensed), next(iter(years[gid]))))
+                                 first.legacy_ids, tuple(licensed), next(iter(years[gid])),
+                                 frozenset(game_dates[gid])))
     return output
 
 

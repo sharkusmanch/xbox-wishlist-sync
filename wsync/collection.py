@@ -46,7 +46,7 @@ from . import outbox
 from .deku import DekuError, DekuItem, DekuNetworkError, DekuPartialOwn, DekuRateLimited, OwnedEntry
 from .errors import TAError
 from .gamelib_collection import LibraryRow
-from .library import _no_platform
+from .library import _BARE_PLATFORM, _PLATFORM_SUFFIX, _PLATFORM_TAG, _no_platform
 from .match import base_title, norm, pick, strip_edition_noise
 from .overrides import SKIP
 from .ta import TAPaused
@@ -104,22 +104,21 @@ def confirms_360(ta_released: str | None, deku_released: str | None) -> bool:
 
 def release_conflict(row: LibraryRow, deku_released: str | None) -> str | None:
     """Why the Deku item can't be this Game Library game by its release, or None. Decided for the game, never
-    per generation: a contradiction on any Series/One copy rejects the item for every copy.
-      - A copy with exactly one date (the TrueAchievements seed's) and a dated Deku item: they must agree within
-        DATE_WINDOW.
-      - No such copy: the export's IGDB `release_year` (first release on any platform) when present; Deku's Xbox
-        year must be it or the year after (a later port). Absent / null: no check (as before the field existed).
+    per generation, so a rejection holds for every copy:
+      - The game's dates (`game_dates`: every Xbox One/Series row of the game, whatever its title; today only the
+        TrueAchievements seed's) and a dated Deku item: Deku's date must agree with one of them within DATE_WINDOW.
+      - No date: the export's IGDB `release_year` (first release on any platform) when present; Deku's Xbox year
+        must be it or the year after (a later port). Absent / null: no check (as before the field existed).
     A Deku item with no release date (TBA, preorders) passes: preorders are added (owner decision, 2026-12-08)."""
-    dated = sorted({d for c in row.licensed if c.platform in TARGET and len(c.dates) == 1 for d in c.dates})
+    dated = sorted(row.game_dates)
     if not deku_released or (not dated and row.release_year is None):
         return None
     try:
         deku = date.fromisoformat(deku_released)
     except ValueError:
         return f"Deku's release date {deku_released!r} can't be compared"
-    for released in dated:
-        if abs(date.fromisoformat(released) - deku) > DATE_WINDOW:
-            return f"Deku's Xbox release {deku_released} doesn't match the owned copy's {released}"
+    if dated and not any(abs(date.fromisoformat(d) - deku) <= DATE_WINDOW for d in dated):
+        return f"Deku's Xbox release {deku_released} doesn't match the owned copies' {', '.join(dated)}"
     if not dated and not row.release_year <= deku.year <= row.release_year + 1:
         return (f"Deku's Xbox release {deku_released} doesn't fit the game's first release year "
                 f"{row.release_year} (or the year after)")
@@ -137,12 +136,26 @@ def compare_title(row: OwnedRow) -> str:
     """The title a Game Library row is searched and compared with: `match_title` without a trailing platform phrase
     ("Foo (Xbox Series X|S)", "Foo for Xbox One", "Foo - Xbox Series X|S"; the library step's patterns), which no
     Deku title carries. The copy's licence, never this phrase, decides the generation. Other rows: `match_title`."""
+    return _titles(row)[0]
+
+
+def search_title(row: OwnedRow) -> str:
+    """`compare_title` as the store wrote it: the same platform phrase dropped, punctuation and symbols ("&", "™")
+    kept, for the Deku search. Falls back to `compare_title` when the phrase can't be dropped without respelling."""
+    return _titles(row)[1]
+
+
+def _titles(row: OwnedRow) -> tuple[str, str]:
     title = match_title(row)
     if not isinstance(row, LibraryRow):
-        return title
-    bare = _no_platform(title)
+        return title, title
+    bare = _no_platform(title)  # (writes "&" as "and" so "Xbox One & Xbox Series X|S" is dropped whole)
     # Only a removed platform phrase counts: titles it merely respells ("&" -> "and") are kept as they are.
-    return bare if bare and norm(bare) != norm(title) else title
+    if not bare or norm(bare) == norm(title):
+        return title, title
+    kept = _PLATFORM_TAG.sub(" ", title).strip()
+    kept = _PLATFORM_SUFFIX.sub("", _BARE_PLATFORM.sub("", kept)).rstrip(" -–—:")
+    return bare, kept if kept and norm(kept) == norm(bare) else bare
 
 
 def deku_format(media: str) -> str | None:
@@ -538,7 +551,7 @@ class _Step:
                 it = None
         if it is None:
             title = compare_title(row)
-            results = self.deku.search(_query(title))
+            results = self.deku.search(_query(search_title(row)))
             bare = strip_edition_noise(title)
             if not isinstance(row, LibraryRow) and not _has_exact(title, results) and norm(bare) != norm(title):
                 seen = {s for _, s in results}
@@ -656,7 +669,7 @@ def _library_overrides(rows, overrides, cache):
     result = dict(overrides)
     names = {}
     for row in rows:
-        names.setdefault(norm(match_title(row)), set()).add(row.ta_id)
+        names.setdefault(norm(compare_title(row)), set()).add(row.ta_id)
     for row in rows:
         keys = (row.ta_id, *row.legacy_ids)
         slugs = {overrides[key]["deku"] for key in keys if key in overrides}
@@ -667,7 +680,7 @@ def _library_overrides(rows, overrides, cache):
                 if not current or current.get("checked", "") < old.get("checked", ""):
                     cache[str(row.ta_id)] = dict(old)
                 break
-        if SKIP in slugs or len(slugs) > 1 or (not slugs and len(names[norm(match_title(row))]) > 1):
+        if SKIP in slugs or len(slugs) > 1 or (not slugs and len(names[norm(compare_title(row))]) > 1):
             result[row.ta_id] = {"deku": SKIP}
         elif slugs:
             result[row.ta_id] = {"deku": slugs.pop()}
