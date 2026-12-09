@@ -21,8 +21,8 @@ PLATFORMS = {"xbox-series": "xbox-series-x-s", "xbox-one": "xbox-one", "xbox-360
 MEDIA = {"digital": "Digital", "disc-to-digital": "Disc-to-Digital", "disc": "Disc", "unknown": ""}
 YEARS = range(1950, 2101)  # a sane IGDB first-release year; anything else is a malformed row
 X360 = PLATFORMS["xbox-360"]
-# Row keys (`LibraryRow.ta_id`): -game_id for a game's primary product, `_secondary_key` for its other products.
-# Game ids stay below the base, so the two ranges are disjoint and every key ends in its game's id.
+# Product ids (`_product_id`) are multiples of the base plus the game id. Game ids stay below the base, so a product
+# id never meets a game's own key (-game_id) and always ends in its game's id.
 PRODUCT_KEY_BASE = 10**7
 
 
@@ -36,8 +36,9 @@ class License:
 
 @dataclass(frozen=True)
 class LibraryRow(OwnedRow):
-    # One owned product of a game. Negative keys (`ta_id`) are private to Game Library rows, disjoint from
-    # historical positive TA IDs.
+    # One owned product of a game. Negative keys are private to Game Library rows, disjoint from historical positive
+    # TA IDs. `ta_id` is the row's cache key: -game_id for the game's primary product (a slot: it passes to another
+    # product when a shorter title is owned), the product's id for every other product.
     legacy_ids: tuple[int, ...] = ()
     licensed: tuple[License, ...] = ()
     # IGDB's first release year on any platform (export v0.9.0+); None when absent, null or unknown.
@@ -47,6 +48,9 @@ class LibraryRow(OwnedRow):
     game_dates: frozenset[str] = frozenset()
     # The export's game. Shared by every product row of the game; `ta_id` is -game_id on the primary product only.
     game_id: int = 0
+    # The product's own id (`_product_id`), the same whether or not the product is the primary: what the writer shows
+    # for the row and what an override for this product is written under, so it follows the product, not the slot.
+    product_id: int = 0
 
 
 def compare_titles(title: str, platform: str) -> tuple[str, str]:
@@ -74,9 +78,9 @@ def product_key(title: str, platform: str) -> str:
     return norm(compare_titles(title, platform)[0])
 
 
-def _secondary_key(gid: int, product: str) -> int:
-    """The row key of a product that is not its game's primary: from the game and the product alone, so it never
-    moves when the game's other products come and go or its copies are reordered."""
+def _product_id(gid: int, product: str) -> int:
+    """A product's id: from the game and the product alone, so it never moves when the game's other products come
+    and go, its copies are reordered, or the product gains or loses the primary slot."""
     digest = sha256(f"{gid}\n{product}".encode("utf-8")).digest()
     return -((1 + int.from_bytes(digest[:4], "big")) * PRODUCT_KEY_BASE + gid)
 
@@ -132,9 +136,9 @@ def read_collection(http, url, token) -> list[LibraryRow]:
         # The primary product keeps the game's own key: the shortest normalised title (the base game beside its
         # editions), whatever the platforms, formats and order of the copies.
         primary = min(products, key=lambda product: (len(product), product))
-        row_keys = {product: -gid if product == primary else _secondary_key(gid, product) for product in products}
-        if len(set(row_keys.values())) != len(row_keys):
-            raise ValueError("invalid Game Library collection row")  # two products of one game under one key
+        product_ids = {product: _product_id(gid, product) for product in products}
+        if len(set(product_ids.values())) != len(product_ids):
+            raise ValueError("invalid Game Library collection row")  # two products of one game under one id
         for product in sorted(products, key=lambda product: (product != primary, product)):
             options = products[product]
             # Keep platform, format and release date from the same copy. Digital first for dual-format games.
@@ -149,9 +153,10 @@ def read_collection(http, url, token) -> list[LibraryRow]:
                 licensed.append(License(PLATFORMS[generation], MEDIA[matches[0][1]], dates, tuple(sorted(ids))))
             first = licensed[0]
             released = next(iter(first.dates)) if len(first.dates) == 1 else None
-            output.append(LibraryRow(row_keys[product], title, first.platform, "Owned", first.media, released,
-                                     first.legacy_ids, tuple(licensed), next(iter(years[gid])),
-                                     frozenset(game_dates[gid]), gid))
+            product_id = product_ids[product]
+            output.append(LibraryRow(-gid if product == primary else product_id, title, first.platform, "Owned",
+                                     first.media, released, first.legacy_ids, tuple(licensed),
+                                     next(iter(years[gid])), frozenset(game_dates[gid]), gid, product_id))
     return output
 
 

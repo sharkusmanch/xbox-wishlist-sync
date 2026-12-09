@@ -541,8 +541,11 @@ class _Step:
         platform = extra.get("platform") or TARGET.get(row.platform, row.platform)
         text = {MATCHED: "already in the collection", ADDED: "added", FOUND: "would add (dry run)",
                 NONE: "no match"}[status]
+        # A live run has no review list: an unmatched Game Library row says here which id overrides it.
+        hint = status == NONE and isinstance(row, LibraryRow)
         self.run.say(f"collection: {entry['title']} [{platform}] -> {text}"
-                     + (f" ({slug})" if slug else "") + (f": {reason}" if reason else ""))
+                     + (f" ({slug})" if slug else "") + (f": {reason}" if reason else "")
+                     + (f" [override id {_override_id(_override_key(row))}]" if hint else ""))
 
     @staticmethod
     def _title_matches(row, item):
@@ -710,16 +713,26 @@ def _started_as(row: OwnedRow, guard: dict | None, record: dict) -> str:
     return row.title
 
 
+def _unreached(rows, overrides) -> list[str]:
+    """The `collection` override keys that reach no Game Library row, as the file writes them (TA ids, then
+    `game:<n>`): a product or game no longer in the export, an id that never was one, a TA id no row carries."""
+    reached = {key for row in rows for key in (row.ta_id, row.product_id, *row.legacy_ids)}
+    return [f"game:{-key}" if key < 0 else str(key)
+            for key in sorted(set(overrides) - reached, key=lambda key: (key < 0, abs(key)))]
+
+
 def _library_overrides(rows, overrides, cache):
     """Carry forward explicit overrides and write-ahead guards from known TA identities. A row is addressed by its
-    own key (the id the review shows) and by its legacy TA ids. A "skip" on the game's key (`game:<game_id>`) also
-    skips every other product row of the game; a slug there is the primary product's alone."""
+    product's id (the id shown for it, `_override_key`: it follows the product), by its cache key and by its legacy
+    TA ids; two different slugs reaching one row skip it. The game's key (`game:<game_id>`, the primary product's
+    cache key) is the game: a "skip" there skips every product row of the game, a slug there goes to whichever
+    product is the primary."""
     result = dict(overrides)
     names = {}  # (two rows of one game never share a product key: the reader splits a game by it)
     for row in rows:
         names.setdefault(product_key(row.title, row.platform), set()).add(row.ta_id)
     for row in rows:
-        keys = (row.ta_id, *row.legacy_ids)
+        keys = {row.ta_id, row.product_id, *row.legacy_ids}
         slugs = {overrides[key]["deku"] for key in keys if key in overrides}
         for key in row.legacy_ids:
             old = cache.get(str(key), {})
@@ -756,6 +769,9 @@ def run_collection_step(run, deku, ta, state, overrides: dict[int, dict], now: d
         if rows is None:
             return res
     else:
+        unreached = _unreached(rows, overrides)
+        if unreached:
+            run.say("collection: `collection` overrides that reach no Game Library row: " + ", ".join(unreached))
         overrides = _library_overrides(rows, overrides, state.collection)
     if run.past_deadline():
         res.stopped = "write deadline"
@@ -837,7 +853,7 @@ def _review_lists(rows: list[OwnedRow], plan: CollectionPlan, cache: dict[str, d
             would.append((r.title, entry.get("slug") or "?", entry.get("format") or "format unset",
                           entry.get("platform") or TARGET[r.platform]))
         elif entry.get("status") == NONE:
-            unmatched.append((r.title, r.ta_id))
+            unmatched.append((r.title, _override_key(r)))
         elif r.ta_id in plan.unsettled or entry.get("status") in UNSETTLED:
             continue  # its item is under "Check by hand"
         else:
@@ -853,6 +869,12 @@ def review_signature(rows: list[OwnedRow], plan: CollectionPlan, cache: dict[str
     would, unmatched, check, _, _ = _review_lists(rows, plan, cache, unconfirmed)
     blob = json.dumps([would, unmatched, check], ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _override_key(row: OwnedRow) -> int:
+    """The key to write an override for this row under: a Game Library row's product id, which stays with the
+    product whichever product holds the game's own key (`ta_id` of the primary); a TA row's TA id."""
+    return row.product_id if isinstance(row, LibraryRow) and row.product_id else row.ta_id
 
 
 def _override_id(key):
@@ -913,7 +935,7 @@ def _review_360_lists(rows: list[OwnedRow], plan: CollectionPlan, cache: dict[st
             would.append((r.title, entry.get("slug") or "?", entry.get("format") or "format unset",
                           entry.get("platform") or "xbox_one"))
         elif entry.get("status") == NONE:
-            unmatched.append((r.title, r.ta_id, entry.get("reason") or "no reason recorded"))
+            unmatched.append((r.title, _override_key(r), entry.get("reason") or "no reason recorded"))
         elif r.ta_id in plan.unsettled or entry.get("status") in UNSETTLED:
             continue  # an add that may have left an entry: the step reports it as an issue
         else:

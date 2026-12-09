@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import re
 from datetime import timedelta
 
@@ -403,7 +404,7 @@ def list_on_deku(h, *titles, offered=("xbox_series", "xbox_one"), released=None)
         h.deku.games[slug_of(title)] = (title, set(offered), released)
 
 
-def secondary_key(game_id, product):
+def product_id(game_id, product):
     digest = hashlib.sha256(f"{game_id}\n{product}".encode("utf-8")).digest()
     return -((1 + int.from_bytes(digest[:4], "big")) * 10**7 + game_id)
 
@@ -480,12 +481,12 @@ def test_no_two_rows_of_a_game_share_a_comparison_title():
                 copy(8, BASE, ("xbox-series",))])
     assert [(r.game_id, norm(compare_title(r))) for r in got] == [
         (7, "alpha quest"), (7, "alpha quest deluxe edition"), (8, "alpha quest")]
-    assert [r.ta_id for r in got] == [-7, secondary_key(7, "alpha quest deluxe edition"), -8]
+    assert [r.ta_id for r in got] == [-7, product_id(7, "alpha quest deluxe edition"), -8]
 
 
 def test_spellings_that_normalise_differently_are_two_products(tmp_path):
     rows = [copy(7, "ALPHAQUEST 6", ("xbox-series",)), copy(7, "Alpha Quest\u00ae 6", ("xbox-one",))]
-    assert keys(rows) == {"ALPHAQUEST 6": -7, "Alpha Quest\u00ae 6": secondary_key(7, "alpha quest 6")}
+    assert keys(rows) == {"ALPHAQUEST 6": -7, "Alpha Quest\u00ae 6": product_id(7, "alpha quest 6")}
     h = harness(tmp_path, rows)
     list_on_deku(h, "Alpha Quest 6")
     assert h.run() == 0 and owns(h) == [("own", "alpha-quest-6", "digital", "xbox_one")]
@@ -505,7 +506,7 @@ def test_two_products_that_reach_one_deku_item_make_one_add(tmp_path):
 def test_the_primary_product_has_the_shortest_normalised_title():
     base = copy(7, BASE, ("xbox-one",), "disc")
     deluxe = copy(7, DELUXE, ("xbox-series",))  # on the newer platform: the old reader's only row
-    want = {BASE: -7, DELUXE: secondary_key(7, "alpha quest deluxe edition")}
+    want = {BASE: -7, DELUXE: product_id(7, "alpha quest deluxe edition")}
     assert keys([base, deluxe]) == keys([deluxe, base]) == want
     assert keys([copy(7, BASE, ("xbox-series",)), copy(7, DELUXE, ("xbox-one",), "disc")]) == want
     assert [(r.title, r.ta_id, r.game_id) for r in read([deluxe, base, copy(3, "Beta Saga")])] == [
@@ -517,10 +518,10 @@ def test_the_primary_product_has_the_shortest_normalised_title():
 
 def test_a_secondary_products_key_only_changes_with_its_own_primary_slot():
     two = keys([copy(7, GOLD), copy(7, DELUXE)])
-    assert two == {GOLD: -7, DELUXE: secondary_key(7, "alpha quest deluxe edition")}
+    assert two == {GOLD: -7, DELUXE: product_id(7, "alpha quest deluxe edition")}
     three = keys([copy(7, BASE, ("xbox-series",)), copy(7, DELUXE), copy(7, GOLD)])
     # A third product took the primary slot: Gold lost it (new key), Deluxe keeps its key.
-    assert three == {BASE: -7, DELUXE: two[DELUXE], GOLD: secondary_key(7, "alpha quest gold edition")}
+    assert three == {BASE: -7, DELUXE: two[DELUXE], GOLD: product_id(7, "alpha quest gold edition")}
     assert keys([copy(7, BASE), copy(7, GOLD)])[GOLD] == three[GOLD]  # Deluxe gone: Gold's key stays
     # The key is the product's, not a spelling's or a copy's: another spelling, platform or format keeps it.
     respelled = [copy(7, BASE), copy(7, "ALPHA QUEST\u00ae Deluxe Edition (Xbox One)", ("xbox-one",), "disc")]
@@ -539,9 +540,10 @@ def test_two_products_of_one_game_with_the_same_key_fail_the_read(monkeypatch):
     rows = [copy(7, BASE), copy(7, DELUXE), copy(7, GOLD)]
     assert len(read(rows)) == 3
     monkeypatch.setattr("wsync.gamelib_collection.sha256", lambda data: Constant())
-    assert len(read(rows[:2])) == 2  # one secondary product: nothing to collide with
-    with pytest.raises(ValueError):
-        read(rows)
+    assert len(read(rows[:1])) == 1  # a game's only product: nothing to collide with
+    for colliding in (rows, rows[:2]):  # every product has an id, the primary too
+        with pytest.raises(ValueError):
+            read(colliding)
 
 
 def test_a_game_id_beyond_the_product_key_base_fails_the_read():
@@ -600,7 +602,7 @@ def base_and_deluxe(tmp_path, overrides=None):
 BASE_ADD = ("own", "alpha-quest", "digital", "xbox_one")
 DELUXE_ADD = ("own", "alpha-quest-deluxe-edition", "digital", "xbox_series")
 # The Deluxe Edition row's own override id, as the review shows it.
-DELUXE_ID = f"game:{-secondary_key(7, 'alpha quest deluxe edition')}"
+DELUXE_ID = f"game:{-product_id(7, 'alpha quest deluxe edition')}"
 
 
 def test_a_skip_on_the_game_skips_every_product_of_it(tmp_path):
@@ -717,3 +719,126 @@ def test_a_row_without_a_guard_settles_an_unconfirmed_item_under_the_title_that_
     # The base game's own outcome follows from its own lookup: the override's item already has an Xbox entry.
     assert h.run() == 0 and not owns(h)
     assert (cache(h)["-7"]["status"], cache(h)["-7"]["slug"], cache(h)["-7"]["title"]) == ("matched", DELUXE_SLUG, BASE)
+
+
+# --------------------------------------------------------------------------- overrides follow the product (E8)
+
+BASE_ID = f"game:{-product_id(7, 'alpha quest')}"  # the base game's own id; `game:7` is the game
+
+
+def displayed_ids(tmp_path, rows):
+    """title -> the override id the dry-run review shows for the row. Nothing is on Deku, so every row is unmatched."""
+    tmp_path.mkdir()
+    h = only_collection(tmp_path, {}, [], collection_source="game-library",
+                        game_library_read_token="test-read", game_library_url="http://library/")
+    h.gamelib = Export(rows)
+    assert h.run() == 0
+    return dict(re.findall(r"^- (.+) \((game:\d+)\)$", h.reporter.collection_reviews[-1][0], flags=re.M))
+
+
+def test_every_row_carries_its_products_id():
+    base, deluxe = read([copy(7, BASE, ("xbox-one",)), copy(7, DELUXE, ("xbox-series",))])
+    assert (base.ta_id, base.product_id) == (-7, product_id(7, "alpha quest"))
+    assert deluxe.ta_id == deluxe.product_id == product_id(7, "alpha quest deluxe edition")
+    (alone,) = read([copy(7, DELUXE, ("xbox-series",))])  # the same product as the game's primary: same id
+    assert (alone.ta_id, alone.product_id) == (-7, deluxe.product_id)
+
+
+def test_the_displayed_id_is_the_products_own_and_addresses_its_row(tmp_path):
+    rows = [copy(7, BASE, ("xbox-one",)), copy(7, DELUXE, ("xbox-series",))]
+    shown = displayed_ids(tmp_path / "review", rows)
+    assert shown == {BASE: BASE_ID, DELUXE: DELUXE_ID}  # never `game:7`, which is the slot, not the product
+    assert DELUXE_ID == f"game:{-keys(rows)[DELUXE]}"  # a secondary's id is its cache key too
+    # Fed back as overrides, each id reaches the row it was shown for.
+    h = harness(tmp_path, rows, {"collection": {shown[BASE]: {"deku": "beta-saga"},
+                                                shown[DELUXE]: {"deku": "gamma-tale"}}})
+    assert h.run() == 0 and h.deku.searches == []
+    assert sorted(owns(h)) == [("own", "beta-saga", "digital", "xbox_one"),
+                               ("own", "gamma-tale", "digital", "xbox_series")]
+    assert (cache(h)["-7"]["slug"], cache(h)[str(keys(rows)[DELUXE])]["slug"]) == ("beta-saga", "gamma-tale")
+
+
+def test_a_skip_on_a_products_id_follows_it_into_the_primary_slot(tmp_path):
+    h = base_and_deluxe(tmp_path, {"collection": {DELUXE_ID: {"deku": "skip"}}})
+    assert h.run() == 0 and owns(h) == [BASE_ADD]
+    # The base game leaves the export. The edition is the primary product now: its cache key is -7.
+    alone = [copy(7, DELUXE, ("xbox-series",))]
+    assert keys(alone) == {DELUXE: -7}
+    h.gamelib = Export(alone)
+    assert h.run() == 0 and owns(h) == [BASE_ADD] and DELUXE not in h.deku.searches  # still skipped: never added
+
+
+def test_a_slug_on_a_products_displayed_id_stays_with_the_product(tmp_path):
+    deluxe = copy(7, DELUXE, ("xbox-series",))
+    shown = displayed_ids(tmp_path / "review", [deluxe])[DELUXE]  # the edition alone is the game's primary product
+    h = harness(tmp_path, [deluxe], {"collection": {shown: {"deku": "alpha-quest-remastered"}}})
+    list_on_deku(h, "Alpha Quest Remastered")
+    remastered = ("own", "alpha-quest-remastered", "digital", "xbox_series")
+    assert h.run() == 0 and owns(h) == [remastered]
+    # The shorter-titled base game is bought and takes the primary slot. The slug stays with the edition; the base
+    # game is looked up under its own title and added on its own item.
+    h.gamelib = Export([copy(7, BASE, ("xbox-one",)), deluxe])
+    h.deku.searches.clear()
+    assert h.run() == 0 and owns(h) == [remastered, BASE_ADD] and h.deku.searches == [BASE]
+
+
+def test_a_slug_on_the_game_is_the_current_primarys(tmp_path):
+    # `game:<game_id>` is the game, not a product: its slug goes to whichever product is primary.
+    deluxe = copy(7, DELUXE, ("xbox-series",))
+    h = harness(tmp_path, [deluxe], {"collection": {"game:7": {"deku": "gamma-tale"}}})
+    assert h.run() == 0 and owns(h) == [("own", "gamma-tale", "digital", "xbox_series")]
+    (tmp_path / "b").mkdir()
+    h = harness(tmp_path / "b", [copy(7, BASE, ("xbox-series",)), deluxe],
+                {"collection": {"game:7": {"deku": "gamma-tale"}}})
+    list_on_deku(h, DELUXE)
+    assert h.run() == 0 and sorted(owns(h)) == [DELUXE_ADD, ("own", "gamma-tale", "digital", "xbox_series")]
+    assert cache(h)["-7"]["title"] == BASE
+
+
+def test_two_different_slugs_reaching_one_row_skip_it(tmp_path):
+    # The conflict rule holds across a row's ids: the game's slug (it is the primary) against its product id's.
+    h = base_and_deluxe(tmp_path, {"collection": {"game:7": {"deku": "beta-saga"}, BASE_ID: {"deku": "alpha-quest"}}})
+    assert h.run() == 0 and owns(h) == [DELUXE_ADD]
+    h.cfg.overrides.write_text(json.dumps({"collection": {"game:7": {"deku": "alpha-quest"},
+                                                          BASE_ID: {"deku": "alpha-quest"}}}))
+    assert h.run() == 0 and owns(h) == [DELUXE_ADD, BASE_ADD]  # the same slug twice is one slug
+
+
+def test_an_unmatched_row_logs_the_id_to_override_it_with(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    h = harness(tmp_path, [copy(7, BASE, ("xbox-one",)), copy(7, DELUXE, ("xbox-series",)),
+                           copy(9, "Unknown Thing", ("xbox-one",))])
+    assert h.run() == 0 and owns(h) == [BASE_ADD]
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("collection: ")]
+    assert f"collection: {DELUXE} [xbox_series] -> no match: not found [override id {DELUXE_ID}]" in lines
+    unknown = f"game:{-product_id(9, 'unknown thing')}"  # a primary too: its product's id, not `game:9`
+    assert f"collection: Unknown Thing [xbox_one] -> no match: not found [override id {unknown}]" in lines
+    assert f"collection: {BASE} [xbox_one] -> added (alpha-quest)" in lines
+    assert sum("override id" in line for line in lines) == 2
+
+
+def test_overrides_that_reach_no_row_are_listed(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    rows = [copy(7, BASE, ("xbox-one",), ta_id=12), copy(7, DELUXE, ("xbox-series",))]
+    reaching = {"game:7": {"deku": "alpha-quest"}, BASE_ID: {"deku": "alpha-quest"}, "12": {"deku": "alpha-quest"},
+                DELUXE_ID: {"deku": "skip"}}
+    h = harness(tmp_path, rows, {"collection": reaching})
+    assert h.run() == 0 and owns(h) == [BASE_ADD]
+    assert "reach no" not in caplog.text  # every key reaches a row: no line
+    gone = f"game:{-product_id(7, 'alpha quest gold edition')}"  # a product no longer in the export
+    h.cfg.overrides.write_text(json.dumps({"collection": {**reaching, "game:9": {"deku": "skip"},
+                                                          "34": {"deku": "some-slug"}, gone: {"deku": "skip"}}}))
+    caplog.clear()
+    assert h.run() == 0 and owns(h) == [BASE_ADD]
+    said = [r for r in caplog.records if "reach no" in r.getMessage()]
+    assert [r.getMessage() for r in said] == [
+        f"collection: `collection` overrides that reach no Game Library row: 34, game:9, {gone}"]
+    assert said[0].levelno == logging.INFO
+
+
+def test_the_ta_source_lists_no_unreached_overrides(tmp_path, caplog):
+    from test_collection_step import row
+
+    caplog.set_level(logging.INFO)
+    h = live(tmp_path, GAMES, [row(1, "Alpha Quest")], overrides={"collection": {"999": {"deku": "skip"}}})
+    assert h.run() == 0 and "reach no" not in caplog.text
