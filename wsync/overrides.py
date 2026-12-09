@@ -19,6 +19,17 @@ TrueAchievements game id (a positive integer, as a string):
 
     "collection": {"12345": {"deku": "some-slug"}, "67890": {"deku": "skip"}}
 
+With the Game Library source (COLLECTION_SOURCE=game-library) a row is one owned product of a game (the base
+game, an edition, a bundle), keyed "game:<id>" with the id the review shows for it:
+
+    "collection": {"game:7": {"deku": "skip"}, "game:12345670000008": {"deku": "some-slug"}}
+
+- "game:<game id>": the game's primary product (the shortest normalised title, normally the base game). "skip"
+  there skips every product of that game; a slug applies to the primary product only.
+- "game:<a longer number, whose last seven digits are the game id>": one other product of a game. A slug or
+  "skip" applies to that product alone.
+- A TrueAchievements game id still applies to the Game Library product whose copy carried it.
+
 `load_overrides` ignores that key; `load_collection_overrides` reads it.
 
 A top-level "library" object holds the library step's overrides, keyed by Store product ID:
@@ -106,7 +117,8 @@ def load_overrides(path: Path) -> dict[str, dict]:
 
 
 def load_collection_overrides(path: Path) -> dict[int, dict]:
-    """The "collection" object: TrueAchievements game id -> {"deku": slug | "skip"}."""
+    """The "collection" object: TrueAchievements game id -> {"deku": slug | "skip"}. A "game:<id>" key (a Game
+    Library row, any positive integer) is returned as -id, the row's key."""
     section = _read(path).get(COLLECTION_KEY)
     if section is None:
         return {}
