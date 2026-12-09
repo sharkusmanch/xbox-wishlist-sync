@@ -52,7 +52,12 @@ The first run establishes a TA baseline. A live run that finds a potential add o
 the current TA wishlist and plans again before writing. It saves a new snapshot after verifying
 the writes. An interrupted write or failed verification requires another complete read. A dry
 run can preview changes from the saved snapshot. Edits made directly on TA become visible at
-the next live read. The Xbox and Steam wishlist calendar feeds refresh independently.
+the next live read. The snapshot keeps its read time: once it is `WSYNC_TA_WISHLIST_MAX_AGE_DAYS`
+old (default 7), or has no usable read time (a snapshot saved before this setting existed), the next
+run reads TA live even when nothing changed on the Xbox side, so an edit made on TA itself is repaired
+within a week. That read counts against the day's TA request budget like any other (no room: it waits
+for a later run) and fails the same way (a Cloudflare 403 is an issue and the run exits 1); a failed
+read keeps the old snapshot and its read time. The Xbox and Steam wishlist calendar feeds refresh independently.
 
 ## Configuration
 
@@ -63,6 +68,7 @@ the next live read. The Xbox and Steam wishlist calendar feeds refresh independe
 | `WSYNC_OVERRIDES` | Manual match overrides, JSON (default `/config/overrides.json`) |
 | `WSYNC_FEED_MAX_AGE_HOURS` | Oldest feed accepted, by file mtime (default 6) |
 | `WSYNC_TA_READ_AFTER` | `HH:MM` (UTC): read the TA collection once a day, at the first run past this time (set it just after TA's daily purchase import); a read from before the last such time, e.g. after downtime, is redone at the next run. Unset: at most once every 24 h |
+| `WSYNC_TA_WISHLIST_MAX_AGE_DAYS` | Days (default 7, fractions allowed, 0 = every run) after which the stored TA wishlist is read live once even when the Xbox side has not changed (see "Running") |
 | `WSYNC_ACCEPT_FEED_COUNT` | Shrink-guard recovery, see below (same as `--accept-feed-count`) |
 | `DEKU_EMAIL`, `DEKU_PASSWORD`, `DEKU_WISHLIST_ID` | Deku Deals account |
 | `TA_GAMERTAG`, `TA_PASSWORD`, `FLARESOLVERR_URL` | TrueAchievements account, and a FlareSolverr v3 `/v1` endpoint used only for Cloudflare clearances (see below) |
@@ -452,6 +458,36 @@ item. Same-name Game Library releases require an explicit Deku slug. Xbox 360 fo
 check described below. For a read-only count using only the Game Library endpoint, run
 `python -m wsync.gamelib_collection` with the service URL and read token.
 
+**Release check (One/Series).** When unsure that a Deku item is the game owned, the step adds nothing
+(the game is recorded as `none` with the reason, retried after 7 days). The check is made once for the
+game, before any generation is chosen:
+
+- If any One/Series copy carries exactly one release date (today these come only from the
+  TrueAchievements seed) and the Deku item has a release date, they must agree within 31 days. One
+  copy that disagrees rejects the item for every generation: an undated copy of the other generation
+  can no longer get past it.
+- If no copy is dated, the export's `release_year` (Game Library v0.9.0+: IGDB's first release on any
+  platform) is used: Deku's Xbox release year must be that year or the next (a later Xbox port is
+  normal). Earlier, or more than a year later, rejects the item. When the field is absent (a v0.8.0
+  service) or null (IGDB has no date), there is no check, as before. A `release_year` that is not a
+  whole number from 1950 to 2100, or that differs between rows of one game, fails the whole read.
+- A Deku item with no release date (TBA) passes. **Preorders belong in the collection** (owner
+  decision, 2026-12-08): a paid game that is not out yet is added, and there is deliberately no
+  "future release date" guard.
+- A `collection` override for the game skips the check, as before. The generation is still one the
+  Deku item offers and a copy licenses.
+
+**Titles.** The Deku search and the exact-title comparison use the export title without a trailing
+platform phrase ("Tales of Arise (Xbox Series X|S)", "The Quarry for Xbox Series X|S", "Mafia III for
+XBOX One", "… - Xbox Series X|S"; the library step's patterns). A platform word that is part of the name
+("… One" with no "Xbox") stays. The phrase never picks the generation: the copy's licence does. The
+"already in the collection" check still needs the exact export title.
+
+**Editions (undecided).** A base game and its edition (e.g. "Foo" and "Foo Deluxe Edition") are separate
+games in the export and are matched separately, each needing its exact Deku title. Whether one purchase
+should give one Deku entry or two is pending an owner decision, so grouping, the "already owned" title
+rule and the search fallback are unchanged for now.
+
 ### TrueAchievements source
 
 
@@ -563,7 +599,7 @@ must never read as "remove everything"). If the wishlist really did shrink that 
 
 ## State
 
-`/state/state.json` keeps the last accepted feed count, the verified TA wishlist (`ta_wishlist`), the
+`/state/state.json` keeps the last accepted feed count, the verified TA wishlist (`ta_wishlist`, with its read time), the
 last failure's digest, the day's TrueAchievements request counts (`ta_requests`), the day the "request
 budget spent" task was opened for (`ta_budget_task`), the TA login back-off (`ta_login`), the resolved productId → Deku slug / TA game (and
 DLC) ids, the TrueAchievements lookups that found nothing to add (kept until due) and the failed
