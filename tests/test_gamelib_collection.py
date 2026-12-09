@@ -1,6 +1,12 @@
+import hashlib
+import re
+from datetime import timedelta
+
 import pytest
 
-from test_collection_step import GAMES, cache, live, owns
+from test_collection_step import GAMES, cache, live, only_collection, owns
+from test_run import NOW
+from wsync.deku import OwnedDetail
 from wsync.gamelib_collection import read_collection
 from wsync.run import config_from
 
@@ -103,9 +109,12 @@ def test_generations_and_editions_do_not_share_ta_overrides_or_dates():
     upgraded = copy(8, "Alpha Quest Series Edition", ("xbox-series",), ta_id=34)
     original = copy(8, "Alpha Quest", ("xbox-one",), ta_id=12)
     original["released"] = "2018-01-01"
-    (row,) = read_collection(Export([original, upgraded]), "http://library", "test-read")
-    assert row.legacy_ids == (34,)
+    # Two products of one game, a row each (B3): the edition's row is the old single row, the base game has its own.
+    base, row = read_collection(Export([original, upgraded]), "http://library", "test-read")
+    assert (row.title, row.legacy_ids) == ("Alpha Quest Series Edition", (34,))
     assert row.released is None and [(c.platform, c.media) for c in row.licensed] == [("xbox-series-x-s", "Digital")]
+    assert (base.title, base.legacy_ids, base.released) == ("Alpha Quest", (12,), "2018-01-01")
+    assert [(c.platform, c.media) for c in base.licensed] == [("xbox-one", "Digital")]
     upgraded["title"] = original["title"]
     (row,) = read_collection(Export([original, upgraded]), "http://library", "test-read")
     assert row.legacy_ids == (34,) and row.released is None
@@ -366,3 +375,213 @@ def test_the_generation_prefers_a_copy_whose_own_date_does_not_disagree(tmp_path
                            copy(7, "Alpha Quest", ("xbox-series",), released=series_date)])
     h.deku.games["alpha-quest"] = ("Alpha Quest", offered, "2015-08-10")
     assert h.run() == 0 and owns(h) == [("own", "alpha-quest", "digital", want)]
+
+
+# --------------------------------------------------------------------------- one row per owned product (B3)
+
+BASE, DELUXE, GOLD = "Alpha Quest", "Alpha Quest Deluxe Edition", "Alpha Quest Gold Edition"
+# The owner's examples, as invented titles: a remaster and a Game of the Year edition are games of their own.
+PAIRS = [("Mobster Saga II", "Mobster Saga II: Definitive Edition"),
+         ("Cave Diver", "Cave Diver - Game of the Year Edition")]
+
+
+def read(rows):
+    return read_collection(Export(rows), "http://library", "test-read")
+
+
+def keys(rows):
+    return {row.title: row.ta_id for row in read(rows)}
+
+
+def slug_of(title):
+    return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+
+
+def list_on_deku(h, *titles, offered=("xbox_series", "xbox_one"), released=None):
+    for title in titles:
+        h.deku.games[slug_of(title)] = (title, set(offered), released)
+
+
+def secondary_key(game_id, product):
+    digest = hashlib.sha256(f"{game_id}\n{product}".encode("utf-8")).digest()
+    return -((1 + int.from_bytes(digest[:4], "big")) * 10**7 + game_id)
+
+
+def test_a_base_game_and_its_edition_under_one_game_get_an_entry_each(tmp_path):
+    h = harness(tmp_path, [copy(7, BASE, ("xbox-one",)), copy(7, DELUXE, ("xbox-series",))])
+    list_on_deku(h, DELUXE)
+    assert h.run() == 0
+    assert sorted(owns(h)) == [("own", "alpha-quest", "digital", "xbox_one"),
+                               ("own", "alpha-quest-deluxe-edition", "digital", "xbox_series")]
+    h.deku.searches.clear()
+    assert h.run() == 0 and len(owns(h)) == 2 and h.deku.searches == []  # a second run adds nothing
+
+
+def test_an_edition_without_a_deku_item_of_its_own_is_not_found(tmp_path):
+    rows = [copy(7, BASE, ("xbox-one",)), copy(7, DELUXE, ("xbox-series",))]
+    key = str(keys(rows)[DELUXE])
+    h = harness(tmp_path, rows)
+    assert h.run() == 0 and owns(h) == [("own", "alpha-quest", "digital", "xbox_one")]
+    assert cache(h)["-7"]["status"] == "added" and cache(h)["-7"]["title"] == BASE
+    edition = cache(h)[key]
+    assert (edition["status"], edition["slug"], edition["reason"]) == ("none", None, "not found")
+    # One search per product, each on its own title: never the edition under the stripped (base) title.
+    assert sorted(h.deku.searches) == [BASE, DELUXE]
+    # The base's entry is in the Deku collection now. The edition is still not "already": it cools 7 days, then is
+    # searched again under its own title.
+    h.deku.searches.clear()
+    assert h.run() == 0 and h.deku.searches == [] and cache(h)[key]["status"] == "none"
+    h.now = NOW + timedelta(days=8)
+    assert h.run() == 0 and h.deku.searches == [DELUXE]
+    assert owns(h) == [("own", "alpha-quest", "digital", "xbox_one")]
+
+
+@pytest.mark.parametrize("ids", [(7, 7), (7, 8)], ids=["one game_id", "separate game_ids"])
+@pytest.mark.parametrize("base, edition", PAIRS)
+def test_an_edition_in_the_deku_collection_never_counts_as_the_base_game(tmp_path, base, edition, ids):
+    h = harness(tmp_path, [copy(ids[0], base, ("xbox-one",)), copy(ids[1], edition, ("xbox-series",))])
+    list_on_deku(h, base, edition)
+    h.deku.owned[slug_of(edition)] = [OwnedDetail("o1", "xbox_series", "digital")]  # only the edition's entry
+    assert h.run() == 0 and owns(h) == [("own", slug_of(base), "digital", "xbox_one")]
+
+
+@pytest.mark.parametrize("owned", [0, 1], ids=["base owned", "edition owned"])
+@pytest.mark.parametrize("pair", PAIRS)
+def test_only_the_owned_product_is_added_when_deku_lists_both(tmp_path, pair, owned):
+    h = harness(tmp_path, [copy(7, pair[owned], ("xbox-one",))])
+    list_on_deku(h, *pair)
+    assert h.run() == 0 and owns(h) == [("own", slug_of(pair[owned]), "digital", "xbox_one")]
+
+
+def test_spellings_of_one_product_are_one_row_and_never_trip_the_same_name_guard(tmp_path):
+    rows = [copy(7, "Rook's Gambit", ("xbox-one",)),
+            copy(7, "Rook\u2019s Gambit\u00ae", ("xbox-series",)),
+            copy(7, "Rook's Gambit (Xbox One)", ("xbox-one",), "disc"),
+            copy(7, "Rook's Gambit (Xbox Series X|S)", ("xbox-series",)),
+            copy(7, "Rook's Gambit - Xbox Series X|S", ("xbox-series",))]
+    (row,) = read(rows)
+    assert (row.ta_id, row.game_id, row.title) == (-7, 7, "Rook's Gambit (Xbox Series X|S)")
+    (row,) = read(rows[::-1])
+    assert (row.ta_id, row.game_id, row.title) == (-7, 7, "Rook's Gambit (Xbox Series X|S)")
+    h = harness(tmp_path, rows)
+    list_on_deku(h, "Rook's Gambit")
+    assert h.run() == 0 and owns(h) == [("own", "rook-s-gambit", "digital", "xbox_series")]
+
+
+def test_no_two_rows_of_a_game_share_a_comparison_title():
+    from wsync.collection import compare_title
+    from wsync.match import norm
+
+    got = read([copy(7, "Alpha Quest (Xbox 360)", ("xbox-360",)), copy(7, BASE, ("xbox-one",)),
+                copy(7, "Alpha Quest for Xbox One", ("xbox-one",), "disc"),
+                copy(7, "ALPHA QUEST\u2122 - Xbox Series X|S", ("xbox-series",)),
+                copy(7, DELUXE, ("xbox-360",)), copy(7, "Alpha Quest Deluxe Edition (Xbox One)", ("xbox-one",)),
+                copy(8, BASE, ("xbox-series",))])
+    assert [(r.game_id, norm(compare_title(r))) for r in got] == [
+        (7, "alpha quest"), (7, "alpha quest deluxe edition"), (8, "alpha quest")]
+    assert [r.ta_id for r in got] == [-7, secondary_key(7, "alpha quest deluxe edition"), -8]
+
+
+def test_spellings_that_normalise_differently_are_two_products(tmp_path):
+    rows = [copy(7, "ALPHAQUEST 6", ("xbox-series",)), copy(7, "Alpha Quest\u00ae 6", ("xbox-one",))]
+    assert keys(rows) == {"ALPHAQUEST 6": -7, "Alpha Quest\u00ae 6": secondary_key(7, "alpha quest 6")}
+    h = harness(tmp_path, rows)
+    list_on_deku(h, "Alpha Quest 6")
+    assert h.run() == 0 and owns(h) == [("own", "alpha-quest-6", "digital", "xbox_one")]
+    assert cache(h)["-7"]["status"] == "none"
+
+
+def test_two_products_that_reach_one_deku_item_make_one_add(tmp_path):
+    rows = [copy(7, BASE, ("xbox-one",)), copy(7, DELUXE, ("xbox-one",))]
+    key = keys(rows)[DELUXE]
+    h = harness(tmp_path, rows, {"collection": {f"game:{-key}": {"deku": "alpha-quest"}}})
+    assert h.run() == 0 and owns(h) == [("own", "alpha-quest", "digital", "xbox_one")]
+    entries = [cache(h)[k] for k in ("-7", str(key))]
+    assert sorted(e["status"] for e in entries) == ["added", "matched"]
+    assert {e["slug"] for e in entries} == {"alpha-quest"}
+
+
+def test_the_primary_product_has_the_shortest_normalised_title():
+    base = copy(7, BASE, ("xbox-one",), "disc")
+    deluxe = copy(7, DELUXE, ("xbox-series",))  # on the newer platform: the old reader's only row
+    want = {BASE: -7, DELUXE: secondary_key(7, "alpha quest deluxe edition")}
+    assert keys([base, deluxe]) == keys([deluxe, base]) == want
+    assert keys([copy(7, BASE, ("xbox-series",)), copy(7, DELUXE, ("xbox-one",), "disc")]) == want
+    assert [(r.title, r.ta_id, r.game_id) for r in read([deluxe, base, copy(3, "Beta Saga")])] == [
+        ("Beta Saga", -3, 3), (BASE, -7, 7), (DELUXE, want[DELUXE], 7)]
+    # Equal lengths: the normalised title decides, whatever the platform or the order.
+    red, blu = copy(7, "Alpha Quest Red", ("xbox-series",)), copy(7, "Alpha Quest Blu", ("xbox-one",))
+    assert keys([red, blu])["Alpha Quest Blu"] == keys([blu, red])["Alpha Quest Blu"] == -7
+
+
+def test_a_secondary_products_key_only_changes_with_its_own_primary_slot():
+    two = keys([copy(7, GOLD), copy(7, DELUXE)])
+    assert two == {GOLD: -7, DELUXE: secondary_key(7, "alpha quest deluxe edition")}
+    three = keys([copy(7, BASE, ("xbox-series",)), copy(7, DELUXE), copy(7, GOLD)])
+    # A third product took the primary slot: Gold lost it (new key), Deluxe keeps its key.
+    assert three == {BASE: -7, DELUXE: two[DELUXE], GOLD: secondary_key(7, "alpha quest gold edition")}
+    assert keys([copy(7, BASE), copy(7, GOLD)])[GOLD] == three[GOLD]  # Deluxe gone: Gold's key stays
+    # The key is the product's, not a spelling's or a copy's: another spelling, platform or format keeps it.
+    respelled = [copy(7, BASE), copy(7, "ALPHA QUEST\u00ae Deluxe Edition (Xbox One)", ("xbox-one",), "disc")]
+    assert keys(respelled)["ALPHA QUEST\u00ae Deluxe Edition (Xbox One)"] == two[DELUXE]
+    # Another game's product of the same name has another key, and every key says which game it belongs to.
+    other = keys([copy(8, BASE), copy(8, DELUXE)])[DELUXE]
+    assert other != two[DELUXE] and (-other % 10**7, -two[DELUXE] % 10**7) == (8, 7)
+    assert -two[DELUXE] >= 10**7
+
+
+def test_two_products_of_one_game_with_the_same_key_fail_the_read(monkeypatch):
+    class Constant:
+        def digest(self):
+            return bytes(32)
+
+    rows = [copy(7, BASE), copy(7, DELUXE), copy(7, GOLD)]
+    assert len(read(rows)) == 3
+    monkeypatch.setattr("wsync.gamelib_collection.sha256", lambda data: Constant())
+    assert len(read(rows[:2])) == 2  # one secondary product: nothing to collide with
+    with pytest.raises(ValueError):
+        read(rows)
+
+
+def test_a_game_id_beyond_the_product_key_base_fails_the_read():
+    assert [r.ta_id for r in read([copy(10**7 - 1, BASE)])] == [-(10**7 - 1)]
+    with pytest.raises(ValueError):
+        read([copy(10**7, BASE)])
+
+
+def test_each_product_row_is_built_from_its_own_copies_and_carries_the_games_dates_and_year():
+    rows = [copy(7, BASE, ("xbox-one",), "disc", ta_id=12, released="2018-01-01", release_year=2018),
+            copy(7, BASE, ("xbox-series",), ta_id=13, release_year=2018),
+            copy(7, DELUXE, ("xbox-series",), ta_id=34, released="2020-11-10", release_year=2018)]
+    base, deluxe = read(rows)
+    assert (base.title, base.platform, base.media, base.released, base.legacy_ids) == (
+        BASE, "xbox-series-x-s", "Digital", None, (13,))
+    assert [(c.platform, c.media, sorted(c.dates), c.legacy_ids) for c in base.licensed] == [
+        ("xbox-series-x-s", "Digital", [], (13,)), ("xbox-one", "Disc", ["2018-01-01"], (12,))]
+    assert (deluxe.title, deluxe.platform, deluxe.media, deluxe.released, deluxe.legacy_ids) == (
+        DELUXE, "xbox-series-x-s", "Digital", "2020-11-10", (34,))
+    assert [(c.platform, c.media, sorted(c.dates), c.legacy_ids) for c in deluxe.licensed] == [
+        ("xbox-series-x-s", "Digital", ["2020-11-10"], (34,))]
+    for row in (base, deluxe):
+        assert row.release_year == 2018 and row.game_dates == {"2018-01-01", "2020-11-10"} and row.game_id == 7
+
+
+def test_the_release_check_stays_game_level_for_an_edition_row(tmp_path):
+    rows = [copy(7, BASE, ("xbox-one",), released="2015-08-01"), copy(7, DELUXE, ("xbox-series",))]
+    h = harness(tmp_path, rows)
+    list_on_deku(h, BASE, released="2015-08-10")
+    list_on_deku(h, DELUXE, released="2023-08-01")  # agrees with no date of the game
+    assert h.run() == 0 and owns(h) == [("own", "alpha-quest", "digital", "xbox_one")]
+    entry = cache(h)[str(keys(rows)[DELUXE])]
+    assert entry["status"] == "none"
+    assert entry["reason"] == "Deku's Xbox release 2023-08-01 doesn't match the owned copies' 2015-08-01"
+
+
+def test_the_review_shows_an_id_that_addresses_the_product_row(tmp_path):
+    rows = [copy(7, BASE, ("xbox-one",)), copy(7, DELUXE, ("xbox-series",))]
+    h = only_collection(tmp_path, GAMES, [], collection_source="game-library",
+                        game_library_read_token="test-read", game_library_url="http://library/")
+    h.gamelib = Export(rows)
+    assert h.run() == 0
+    body = h.reporter.collection_reviews[-1][0]
+    assert f"- {DELUXE} (game:{-keys(rows)[DELUXE]})" in body and f"- {BASE} (`alpha-quest`, digital, xbox_one)" in body

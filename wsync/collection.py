@@ -45,8 +45,7 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 from . import outbox
 from .deku import DekuError, DekuItem, DekuNetworkError, DekuPartialOwn, DekuRateLimited, OwnedEntry
 from .errors import TAError
-from .gamelib_collection import LibraryRow
-from .library import _BARE_PLATFORM, _PLATFORM_SUFFIX, _PLATFORM_TAG, _no_platform
+from .gamelib_collection import LibraryRow, compare_titles, product_key
 from .match import base_title, norm, pick, strip_edition_noise
 from .overrides import SKIP
 from .ta import TAPaused
@@ -157,16 +156,11 @@ def search_title(row: OwnedRow) -> str:
 
 
 def _titles(row: OwnedRow) -> tuple[str, str]:
-    title = match_title(row)
     if not isinstance(row, LibraryRow):
+        title = match_title(row)
         return title, title
-    bare = _no_platform(title)  # (writes "&" as "and" so "Xbox One & Xbox Series X|S" is dropped whole)
-    # Only a removed platform phrase counts: titles it merely respells ("&" -> "and") are kept as they are.
-    if not bare or norm(bare) == norm(title):
-        return title, title
-    kept = _PLATFORM_TAG.sub(" ", title).strip()
-    kept = _PLATFORM_SUFFIX.sub("", _BARE_PLATFORM.sub("", kept)).rstrip(" -–—:")
-    return bare, kept if kept and norm(kept) == norm(bare) else bare
+    # The reader's own helper: the title a row is compared with is the one its product was keyed by.
+    return compare_titles(row.title, row.platform)
 
 
 def deku_format(media: str) -> str | None:
@@ -685,9 +679,9 @@ class _Step:
 def _library_overrides(rows, overrides, cache):
     """Carry forward explicit overrides and write-ahead guards from known TA identities."""
     result = dict(overrides)
-    names = {}
+    names = {}  # (two rows of one game never share a product key: the reader splits a game by it)
     for row in rows:
-        names.setdefault(norm(compare_title(row)), set()).add(row.ta_id)
+        names.setdefault(product_key(row.title, row.platform), set()).add(row.ta_id)
     for row in rows:
         keys = (row.ta_id, *row.legacy_ids)
         slugs = {overrides[key]["deku"] for key in keys if key in overrides}
@@ -698,7 +692,7 @@ def _library_overrides(rows, overrides, cache):
                 if not current or current.get("checked", "") < old.get("checked", ""):
                     cache[str(row.ta_id)] = dict(old)
                 break
-        if SKIP in slugs or len(slugs) > 1 or (not slugs and len(names[norm(compare_title(row))]) > 1):
+        if SKIP in slugs or len(slugs) > 1 or (not slugs and len(names[product_key(row.title, row.platform)]) > 1):
             result[row.ta_id] = {"deku": SKIP}
         elif slugs:
             result[row.ta_id] = {"deku": slugs.pop()}
