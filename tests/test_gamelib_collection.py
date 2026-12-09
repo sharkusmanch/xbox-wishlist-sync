@@ -226,3 +226,40 @@ def test_conflicting_release_years_for_one_game_fail_the_read():
     with pytest.raises(ValueError):
         read_collection(Export([copy(7, "Alpha", release_year=2019),
                                 copy(7, "Alpha", ("xbox-series",), release_year=2020)]), "http://library", "test-read")
+
+
+# --------------------------------------------------------------------------- platform-suffixed titles (B5)
+
+@pytest.mark.parametrize("title, platform, generation", [
+    ("Tales of Arise (Xbox Series X|S)", "xbox-series", "xbox_series"),
+    ("The Quarry for Xbox Series X|S", "xbox-series", "xbox_series"),
+    ("Mafia III for XBOX One", "xbox-one", "xbox_one"),
+])
+def test_a_trailing_platform_phrase_is_ignored_when_comparing_titles(tmp_path, title, platform, generation):
+    name = title.split(" (")[0].split(" for ")[0]
+    slug = name.lower().replace(" ", "-")
+    h = harness(tmp_path, [copy(7, title, (platform,))])
+    # The item offers both generations: the licence, not the title's platform phrase, decides.
+    h.deku.games[slug] = (name, {"xbox_series", "xbox_one"})
+    assert h.run() == 0 and owns(h) == [("own", slug, "digital", generation)]
+    assert h.deku.searches == [name]
+
+
+def test_the_platform_phrase_never_picks_the_generation(tmp_path):
+    h = harness(tmp_path, [copy(7, "Tales of Arise (Xbox Series X|S)", ("xbox-one",))])
+    h.deku.games["tales-of-arise"] = ("Tales of Arise", {"xbox_series"})
+    assert h.run() == 0 and not owns(h)
+
+
+@pytest.mark.parametrize("title", ["Alpha Quest One", "Alpha Quest for One"])
+def test_one_at_the_end_of_a_name_is_part_of_the_name(tmp_path, title):
+    h = harness(tmp_path, [copy(7, title, ("xbox-one",))])
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_one"})
+    assert h.run() == 0 and not owns(h)
+
+
+def test_titles_without_a_platform_phrase_are_searched_as_they_are(tmp_path):
+    h = harness(tmp_path, [copy(7, "Alpha & Omega", ("xbox-one",))])
+    h.deku.games["alpha-and-omega"] = ("Alpha & Omega", {"xbox_one"})
+    assert h.run() == 0 and owns(h) == [("own", "alpha-and-omega", "digital", "xbox_one")]
+    assert h.deku.searches == ["Alpha & Omega"]

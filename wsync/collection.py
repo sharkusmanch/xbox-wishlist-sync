@@ -46,6 +46,7 @@ from . import outbox
 from .deku import DekuError, DekuItem, DekuNetworkError, DekuPartialOwn, DekuRateLimited, OwnedEntry
 from .errors import TAError
 from .gamelib_collection import LibraryRow
+from .library import _no_platform
 from .match import base_title, norm, pick, strip_edition_noise
 from .overrides import SKIP
 from .ta import TAPaused
@@ -130,6 +131,18 @@ def match_title(row: OwnedRow) -> str:
     if row.platform == X360:
         return re.sub(r"\s*\(Xbox 360\)\s*$", "", row.title, flags=re.I)
     return row.title
+
+
+def compare_title(row: OwnedRow) -> str:
+    """The title a Game Library row is searched and compared with: `match_title` without a trailing platform phrase
+    ("Foo (Xbox Series X|S)", "Foo for Xbox One", "Foo - Xbox Series X|S"; the library step's patterns), which no
+    Deku title carries. The copy's licence, never this phrase, decides the generation. Other rows: `match_title`."""
+    title = match_title(row)
+    if not isinstance(row, LibraryRow):
+        return title
+    bare = _no_platform(title)
+    # Only a removed platform phrase counts: titles it merely respells ("&" -> "and") are kept as they are.
+    return bare if bare and norm(bare) != norm(title) else title
 
 
 def deku_format(media: str) -> str | None:
@@ -500,7 +513,7 @@ class _Step:
     @staticmethod
     def _title_matches(row, item):
         if isinstance(row, LibraryRow):
-            return norm(match_title(row)) == norm(item.title)
+            return norm(compare_title(row)) == norm(item.title)
         return pick(match_title(row), [(item.title, item.slug)]).status == "matched"
 
     def lookup(self, row: OwnedRow) -> None:
@@ -524,7 +537,7 @@ class _Step:
                 self.run.say(f"collection: cached match for {row.title} ({slug}) no longer matches; searching again")
                 it = None
         if it is None:
-            title = match_title(row)
+            title = compare_title(row)
             results = self.deku.search(_query(title))
             bare = strip_edition_noise(title)
             if not isinstance(row, LibraryRow) and not _has_exact(title, results) and norm(bare) != norm(title):
