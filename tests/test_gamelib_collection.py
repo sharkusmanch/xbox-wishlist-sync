@@ -5,9 +5,9 @@ from datetime import timedelta
 
 import pytest
 
-from test_collection_step import GAMES, cache, live, only_collection, owns
+from test_collection_step import GAMES, cache, live, only_collection, owns, unconfirmed
 from test_run import NOW
-from wsync.deku import OwnedDetail
+from wsync.deku import DekuNetworkError, OwnedDetail
 from wsync.gamelib_collection import read_collection
 from wsync.run import config_from
 
@@ -663,3 +663,57 @@ def test_an_unsettled_add_recorded_for_another_product_still_guards_the_game(tmp
     assert h.run() == 1 and not owns(h)  # a hand check, as for any unsettled add
     assert ("item", "alpha-quest-deluxe-edition") in h.deku.calls and BASE not in h.deku.searches
     assert cache(h)["-7"]["status"] == status
+    # The hand check names the product whose add it was, not the product that holds the key now.
+    assert f"check {DELUXE} (alpha-quest-deluxe-edition) on Deku Deals by hand" in " ".join(h.last_issues())
+
+
+# --------------------------------------------------------------------------- review fixes (B3)
+
+DELUXE_SLUG = "alpha-quest-deluxe-edition"
+
+
+def test_an_unsettled_add_is_settled_on_the_product_that_started_it(tmp_path):
+    # Run 1: only the edition is owned, so it is the game's primary product (key -7). Its add dies inside own().
+    deluxe = copy(7, DELUXE, ("xbox-series",))
+    h = harness(tmp_path, [deluxe])
+    list_on_deku(h, DELUXE)
+    h.deku.fail_own[DELUXE_SLUG] = DekuNetworkError("connection reset")
+    assert h.run() == 0 and not owns(h)
+    assert (cache(h)["-7"]["status"], cache(h)["-7"]["title"]) == ("adding", DELUXE)
+    assert set(unconfirmed(h)) == {DELUXE_SLUG}
+    # The create had gone through, but the entry is hidden from the share page. Then the base game is bought: it is
+    # the primary product now and holds -7, with the edition's guard on it.
+    h.deku.fail_own.clear()
+    h.deku.owned[DELUXE_SLUG] = [OwnedDetail("o1", "xbox_series", "digital")]
+    shared = h.deku.collection
+    h.deku.collection = lambda: [e for e in shared() if e.slug != DELUXE_SLUG]
+    h.gamelib = Export([copy(7, BASE, ("xbox-one",)), deluxe])
+    # Run 2: the item page settles the guard. It was the edition's add and is recorded as the edition's.
+    assert h.run() == 0 and not owns(h)
+    settled = cache(h)["-7"]
+    assert (settled["status"], settled["slug"], settled["title"]) == ("added", DELUXE_SLUG, DELUXE)
+    assert unconfirmed(h) == {}
+    # Run 3: the base game gets a lookup and an entry of its own; the edition is not added a second time.
+    assert h.run() == 0 and owns(h) == [BASE_ADD]
+    assert [c for c in h.deku.calls if c[0] == "own"] == [("own", DELUXE_SLUG), ("own", "alpha-quest")]
+    assert (cache(h)["-7"]["status"], cache(h)["-7"]["slug"], cache(h)["-7"]["title"]) == ("added", "alpha-quest", BASE)
+    assert h.run() == 0 and owns(h) == [BASE_ADD]  # and nothing more on a fourth run
+
+
+def test_a_row_without_a_guard_settles_an_unconfirmed_item_under_the_title_that_started_the_add(tmp_path):
+    from wsync.state import State, save_state
+
+    # The edition's add on its item is unconfirmed (item-keyed guard only); the base game is sent to that item by
+    # an override. The entry is on the item page, hidden from the share page.
+    h = harness(tmp_path, [copy(7, BASE, ("xbox-one",))], {"collection": {"game:7": {"deku": DELUXE_SLUG}}})
+    list_on_deku(h, DELUXE)
+    h.deku.owned[DELUXE_SLUG] = [OwnedDetail("o1", "xbox_series", "digital")]
+    h.deku.collection = lambda: []
+    state = State()
+    state.collection_unconfirmed[DELUXE_SLUG] = {"since": NOW.isoformat(), "titles": [DELUXE], "baseline": []}
+    save_state(h.cfg.state, state)
+    assert h.run() == 0 and not owns(h) and unconfirmed(h) == {}
+    assert (cache(h)["-7"]["status"], cache(h)["-7"]["title"]) == ("added", DELUXE)
+    # The base game's own outcome follows from its own lookup: the override's item already has an Xbox entry.
+    assert h.run() == 0 and not owns(h)
+    assert (cache(h)["-7"]["status"], cache(h)["-7"]["slug"], cache(h)["-7"]["title"]) == ("matched", DELUXE_SLUG, BASE)

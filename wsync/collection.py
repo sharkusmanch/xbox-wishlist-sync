@@ -541,7 +541,7 @@ class _Step:
         platform = extra.get("platform") or TARGET.get(row.platform, row.platform)
         text = {MATCHED: "already in the collection", ADDED: "added", FOUND: "would add (dry run)",
                 NONE: "no match"}[status]
-        self.run.say(f"collection: {row.title} [{platform}] -> {text}"
+        self.run.say(f"collection: {entry['title']} [{platform}] -> {text}"
                      + (f" ({slug})" if slug else "") + (f": {reason}" if reason else ""))
 
     @staticmethod
@@ -671,13 +671,17 @@ class _Step:
         unconfirmed = self.state.collection_unconfirmed
         slugs = [it.slug, *([guard["slug"]] if guard and guard.get("slug") else [])]
         record = next((unconfirmed[s] for s in slugs if s in unconfirmed), None) or guard or {}
+        title = _started_as(row, guard, record)
         xbox = [o for o in it.owned if o.platform is None or o.platform in _XBOX]
         if xbox:
             for s in slugs:
                 unconfirmed.pop(s, None)
-            self.run.say(f"collection: {row.title}: the earlier add on {it.slug} is in the collection now")
+            self.run.say(f"collection: {title}: the earlier add on {it.slug} is in the collection now")
             extra = {k: v for k, v in (("format", xbox[0].format), ("platform", xbox[0].platform)) if v}
-            return self._record(row, ADDED, it.slug, **extra)
+            # Recorded under the title the add was started for (as `_settle_visible` keeps it). When that is another
+            # product than the row holding the key now, `_cached` reads the entry as not the row's and the row gets a
+            # lookup of its own, instead of counting as in the collection through this item.
+            return self._record(row, ADDED, it.slug, title=title, **extra)
         baseline = set(record.get("baseline") or ())
         new = sorted(o.platform or "unset" for o in it.owned if o.public_id not in baseline)
         if new:
@@ -687,9 +691,23 @@ class _Step:
             what = ("an earlier collection add on this item was not confirmed, and its page shows no new entry "
                     "since, so it most likely left none (the create may have been refused): add it by hand on "
                     "Xbox if it is missing")
-        raise _Fail(f"check {row.title} ({it.slug}) on Deku Deals by hand: {what}. It is not added again "
+        raise _Fail(f"check {title} ({it.slug}) on Deku Deals by hand: {what}. It is not added again "
                     "until the item shows an Xbox entry, or a `collection` override skips the game or names "
                     "another item; collection step stopped")
+
+
+def _started_as(row: OwnedRow, guard: dict | None, record: dict) -> str:
+    """The title an unsettled add was started under, for a Game Library row: the guard entry's, else the single
+    title of the item's `collection_unconfirmed` record. The row holding the guard's key now may be another product
+    of the game (`_cached`). The row's own title when neither says, and for a TA row (whose game shares one entry)."""
+    if isinstance(row, LibraryRow):
+        title = (guard or {}).get("title")
+        if isinstance(title, str) and title:
+            return title
+        titles = record.get("titles")
+        if isinstance(titles, list) and len(titles) == 1 and isinstance(titles[0], str) and titles[0]:
+            return titles[0]
+    return row.title
 
 
 def _library_overrides(rows, overrides, cache):
