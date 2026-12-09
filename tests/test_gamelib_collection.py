@@ -1,4 +1,5 @@
 import hashlib
+import json
 import re
 from datetime import timedelta
 
@@ -585,3 +586,80 @@ def test_the_review_shows_an_id_that_addresses_the_product_row(tmp_path):
     assert h.run() == 0
     body = h.reporter.collection_reviews[-1][0]
     assert f"- {DELUXE} (game:{-keys(rows)[DELUXE]})" in body and f"- {BASE} (`alpha-quest`, digital, xbox_one)" in body
+
+
+# --------------------------------------------------------------------------- overrides and the cache, per product (B3)
+
+def base_and_deluxe(tmp_path, overrides=None):
+    """Game 7 owns the base game (the primary product, key -7) and its Deluxe Edition; both are Deku items."""
+    h = harness(tmp_path, [copy(7, BASE, ("xbox-one",)), copy(7, DELUXE, ("xbox-series",))], overrides)
+    list_on_deku(h, DELUXE)
+    return h
+
+
+BASE_ADD = ("own", "alpha-quest", "digital", "xbox_one")
+DELUXE_ADD = ("own", "alpha-quest-deluxe-edition", "digital", "xbox_series")
+# The Deluxe Edition row's own override id, as the review shows it.
+DELUXE_ID = f"game:{-secondary_key(7, 'alpha quest deluxe edition')}"
+
+
+def test_a_skip_on_the_game_skips_every_product_of_it(tmp_path):
+    h = base_and_deluxe(tmp_path, {"collection": {"game:7": {"deku": "skip"}}})
+    assert h.run() == 0 and not owns(h) and h.deku.searches == []
+    # ... whatever a product's own override says
+    h.cfg.overrides.write_text(json.dumps({"collection": {"game:7": {"deku": "skip"},
+                                                          DELUXE_ID: {"deku": "alpha-quest-deluxe-edition"}}}))
+    assert h.run() == 0 and not owns(h) and h.deku.searches == []
+    # Without the game's skip, both products are added.
+    h.cfg.overrides.write_text("{}")
+    assert h.run() == 0 and sorted(owns(h)) == [BASE_ADD, DELUXE_ADD]
+
+
+def test_a_skip_on_a_secondary_products_own_id_skips_only_that_product(tmp_path):
+    h = base_and_deluxe(tmp_path, {"collection": {DELUXE_ID: {"deku": "skip"}}})
+    assert h.run() == 0 and owns(h) == [BASE_ADD] and h.deku.searches == [BASE]
+
+
+def test_a_slug_on_the_game_applies_to_the_primary_product_only(tmp_path):
+    h = base_and_deluxe(tmp_path, {"collection": {"game:7": {"deku": "alpha-quest-remastered"}}})
+    list_on_deku(h, "Alpha Quest Remastered")
+    assert h.run() == 0
+    assert sorted(owns(h)) == [DELUXE_ADD, ("own", "alpha-quest-remastered", "digital", "xbox_one")]
+    assert h.deku.searches == [DELUXE]  # the edition is still looked up under its own title
+
+
+def test_a_legacy_ta_skip_reaches_only_the_product_it_was_recorded_for(tmp_path):
+    rows = [copy(7, BASE, ("xbox-one",), ta_id=12), copy(7, DELUXE, ("xbox-series",), ta_id=34)]
+    h = harness(tmp_path, rows, {"collection": {"34": {"deku": "skip"}}})
+    list_on_deku(h, DELUXE)
+    assert h.run() == 0 and owns(h) == [BASE_ADD]
+
+
+def seed(h, entry, unconfirmed=None):
+    from wsync.state import State, save_state
+
+    state = State()
+    state.collection["-7"] = {"checked": NOW.isoformat(), **entry}
+    state.collection_unconfirmed.update(unconfirmed or {})
+    save_state(h.cfg.state, state)
+
+
+@pytest.mark.parametrize("status", ["matched", "added", "found", "none"])
+def test_a_cache_entry_recorded_for_another_product_does_not_stand_for_the_primary(tmp_path, status):
+    # Recorded under the game's key while the edition was the game's only row; the base game is the primary now.
+    h = base_and_deluxe(tmp_path)
+    h.deku.owned["alpha-quest-deluxe-edition"] = [OwnedDetail("o1", "xbox_series", "digital")]
+    seed(h, {"status": status, "slug": "alpha-quest-deluxe-edition", "title": DELUXE})
+    assert h.run() == 0 and owns(h) == [BASE_ADD]
+    entry = cache(h)["-7"]
+    assert (entry["status"], entry["slug"], entry["title"]) == ("added", "alpha-quest", BASE)
+
+
+@pytest.mark.parametrize("status", ["adding", "partial"])
+def test_an_unsettled_add_recorded_for_another_product_still_guards_the_game(tmp_path, status):
+    h = base_and_deluxe(tmp_path)
+    seed(h, {"status": status, "slug": "alpha-quest-deluxe-edition", "title": DELUXE, "baseline": []},
+         {"alpha-quest-deluxe-edition": {"since": NOW.isoformat(), "titles": [DELUXE], "baseline": []}})
+    assert h.run() == 1 and not owns(h)  # a hand check, as for any unsettled add
+    assert ("item", "alpha-quest-deluxe-edition") in h.deku.calls and BASE not in h.deku.searches
+    assert cache(h)["-7"]["status"] == status

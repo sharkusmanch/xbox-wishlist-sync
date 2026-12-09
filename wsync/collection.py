@@ -23,6 +23,8 @@ Per-game cache (`State.collection`, keyed by TA game id as text):
   partial  the add failed after the entry was created (DekuPartialOwn): a hand check is needed.
 An entry made through a `collection` override also stores that slug as `override`: an unchanged
 override cools for 7 days like any other game.
+A Game Library row is one owned product, cached under its own key (`wsync.gamelib_collection`); an
+entry that recorded another product's title is not read as the row's (`_cached`).
 These row statuses only plan and report. The safety guard is keyed by Deku item:
 `State.collection_unconfirmed` lists every item slug (after Deku's redirects) whose add was started
 and not confirmed. It is written and saved before the create request and cleared only once the
@@ -201,6 +203,20 @@ def _parse(stamp) -> datetime | None:
     return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
 
 
+def _cached(row: OwnedRow, cache: dict[str, dict]) -> dict:
+    """The row's cache entry, or {}. A Game Library row's key can pass to another product of its game (the primary
+    product has the game's own key, and a newly owned shorter title takes it over), so an entry that recorded another
+    product's title is not this row's: it reads as absent, and the row gets a lookup of its own instead of counting
+    as in the collection through the other product's item. An `adding` / `partial` entry always counts (an add that
+    may have left an entry guards the key whoever holds it), as does an entry with no title."""
+    entry = cache.get(str(row.ta_id)) or {}
+    title = entry.get("title")
+    if (isinstance(row, LibraryRow) and entry.get("status") not in UNSETTLED and isinstance(title, str) and title
+            and product_key(title, row.platform) != product_key(row.title, row.platform)):
+        return {}
+    return entry
+
+
 def _titled(rep: OwnedRow, norms: set[str], bases: set[str]) -> bool:
     """A Deku collection entry carries the game's title (normalised titles and base titles of the entries).
     An Xbox 360 game needs its exact title: by base title, "Foo" on Xbox 360 would count as owned through
@@ -282,7 +298,7 @@ def plan_collection(
         # The representative's slug wins; otherwise the lowest TA id that has one.
         slug = next((s for r in group
                      if (s := (overrides.get(r.ta_id) or {}).get("deku"))), None)
-        cached = cache.get(str(rep.ta_id)) or {}
+        cached = _cached(rep, cache)
         status = cached.get("status")
         checked = _parse(cached.get("checked")) if cached.get("checked") else None
         cools = {NONE, MATCHED, ADDED} | ({FOUND} if dry_run or (dry_360 and rep.platform == X360) else set())
@@ -677,7 +693,9 @@ class _Step:
 
 
 def _library_overrides(rows, overrides, cache):
-    """Carry forward explicit overrides and write-ahead guards from known TA identities."""
+    """Carry forward explicit overrides and write-ahead guards from known TA identities. A row is addressed by its
+    own key (the id the review shows) and by its legacy TA ids. A "skip" on the game's key (`game:<game_id>`) also
+    skips every other product row of the game; a slug there is the primary product's alone."""
     result = dict(overrides)
     names = {}  # (two rows of one game never share a product key: the reader splits a game by it)
     for row in rows:
@@ -692,7 +710,9 @@ def _library_overrides(rows, overrides, cache):
                 if not current or current.get("checked", "") < old.get("checked", ""):
                     cache[str(row.ta_id)] = dict(old)
                 break
-        if SKIP in slugs or len(slugs) > 1 or (not slugs and len(names[product_key(row.title, row.platform)]) > 1):
+        game_skipped = (overrides.get(-row.game_id) or {}).get("deku") == SKIP
+        if (game_skipped or SKIP in slugs or len(slugs) > 1
+                or (not slugs and len(names[product_key(row.title, row.platform)]) > 1)):
             result[row.ta_id] = {"deku": SKIP}
         elif slugs:
             result[row.ta_id] = {"deku": slugs.pop()}
@@ -792,7 +812,7 @@ def _review_lists(rows: list[OwnedRow], plan: CollectionPlan, cache: dict[str, d
     reps = [r for r in rows if r.ownership == "Owned" and r.platform in TARGET and r.ta_id not in out_ids]
     would, unmatched, already, waiting = [], [], 0, 0
     for r in reps:
-        entry = cache.get(str(r.ta_id)) or {}
+        entry = _cached(r, cache)
         if r.ta_id in already_ids or _counts_entry(entry):
             already += 1
         elif entry.get("status") == FOUND:

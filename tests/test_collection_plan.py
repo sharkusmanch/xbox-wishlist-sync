@@ -1,7 +1,8 @@
 from datetime import datetime, timedelta, timezone
 
-from wsync.collection import TARGET, deku_format, plan_collection
+from wsync.collection import TARGET, deku_format, plan_collection, review_body
 from wsync.deku import OwnedEntry
+from wsync.gamelib_collection import LibraryRow
 from wsync.ta_coll import OwnedRow
 
 NOW = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
@@ -342,3 +343,65 @@ def test_a_360_row_joins_the_series_or_one_game_with_its_exact_title():
             row(3, "Example Saga Definitive Edition", "xbox-one")]
     p = plan(rows)
     assert [r.ta_id for r in p.lookups] == [2] and sorted(r.ta_id for r in p.duplicates) == [1, 3]
+
+
+# ---------------------------------------------------------------- Game Library product rows (B3)
+
+
+def lib(key, title, platform="xbox-series-x-s", game_id=7):
+    return LibraryRow(key, title, platform, "Owned", "Digital", game_id=game_id)
+
+
+def recorded(status, title, slug="foo-deluxe", **extra):
+    return {"-7": {"status": status, "slug": slug, "checked": ago(1), "title": title, **extra}}
+
+
+def test_a_library_rows_cache_entry_recorded_for_another_product_is_absent():
+    foo = lib(-7, "Foo")
+    there = [entry("Foo Deluxe Edition", "xbox_series", slug="foo-deluxe")]
+    for status in ("matched", "added", "found", "none"):
+        p = plan([foo], there, cache=recorded(status, "Foo Deluxe Edition"))
+        assert p.lookups == [foo] and not (p.already or p.cooling), status
+    # Nor does it cool the row's own override slug.
+    other = recorded("none", "Foo Deluxe Edition", None, override="foo-item")
+    p = plan([foo], overrides={-7: {"deku": "foo-item"}}, cache=other)
+    assert p.lookups == [foo] and p.slugs == {-7: "foo-item"} and not p.cooling
+
+
+def test_a_library_rows_own_cache_entry_counts_in_any_spelling_and_without_a_title():
+    foo = lib(-7, "Foo")
+    there = [entry("Something Else", "xbox_series", slug="foo-item")]
+    for title in ("Foo", "FOO\u00ae (Xbox Series X|S)", None, ""):
+        assert plan([foo], there, cache=recorded("matched", title, "foo-item")).already == [foo], title
+    assert plan([foo], cache={"-7": {"status": "none", "slug": None, "checked": ago(1)}}).cooling == [foo]
+    assert plan([foo], cache=recorded("none", "Foo", None)).cooling == [foo]
+
+
+def test_an_unsettled_entry_recorded_for_another_product_still_guards_the_library_row():
+    foo = lib(-7, "Foo")
+    for status in ("adding", "partial"):
+        guard = recorded(status, "Foo Deluxe Edition")["-7"]
+        p = plan([foo], cache={"-7": guard})
+        assert p.lookups == [foo] and p.unsettled == {-7: guard}, status
+
+
+def test_a_ta_rows_cache_entry_counts_whatever_title_it_recorded():
+    # The TrueAchievements source is unchanged: its rows are grouped by base title and share one entry.
+    there = [entry("Something Else", "xbox_series", slug="foo-deluxe")]
+    cache = {"1": recorded("matched", "Foo Deluxe Edition")["-7"]}
+    assert [r.ta_id for r in plan([row(1, "Foo")], there, cache=cache).already] == [1]
+
+
+def test_the_review_does_not_count_a_cache_entry_recorded_for_another_product():
+    foo = lib(-7, "Foo")
+    waiting = {"would_add": 0, "already": 0, "unmatched": 0, "waiting": 1, "check": 0}
+    for status in ("matched", "added", "found", "none"):
+        cache = recorded(status, "Foo Deluxe Edition")
+        assert review_body([foo], plan([foo], cache=cache, budget=0), cache, {})[1] == waiting, status
+    own = recorded("found", "Foo")
+    assert review_body([foo], plan([foo], cache=own, budget=0), own, {})[1] == {**waiting, "would_add": 1, "waiting": 0}
+    # An unsettled add is still a hand check, never a game waiting for its lookup.
+    cache = recorded("partial", "Foo Deluxe Edition")
+    unconfirmed = {"foo-deluxe": {"since": ago(1), "titles": ["Foo Deluxe Edition"]}}
+    counts = review_body([foo], plan([foo], cache=cache, budget=0), cache, unconfirmed)[1]
+    assert counts == {**waiting, "waiting": 0, "check": 1}
