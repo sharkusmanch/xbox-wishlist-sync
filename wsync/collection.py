@@ -559,9 +559,9 @@ class _Step:
         if row.ta_id in self.plan.unsettled:  # an earlier add may have left an entry: never add again
             guard = self.plan.unsettled[row.ta_id]
             if not guard.get("slug"):
-                raise _Fail(f"check {row.title} on Deku Deals by hand: an earlier collection add may have left "
-                            "an entry; not added again until a `collection` override settles it; collection "
-                            "step stopped")
+                raise _Fail(f"check {_started_as(row, guard, {})} on Deku Deals by hand: an earlier collection add "
+                            "may have left an entry; not added again until a `collection` override settles it; "
+                            "collection step stopped")
             return self._recheck(row, self._item(guard["slug"]), guard)
         slug, how = self.plan.slugs.get(row.ta_id), "override"
         self.override = slug

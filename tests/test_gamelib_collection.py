@@ -689,6 +689,16 @@ def test_an_unsettled_add_recorded_for_another_product_still_guards_the_game(tmp
     assert f"check {DELUXE} (alpha-quest-deluxe-edition) on Deku Deals by hand" in " ".join(h.last_issues())
 
 
+def test_a_guard_without_an_item_names_the_product_whose_add_it_was(tmp_path):
+    # An unsettled entry with no slug is not one the step writes (a hand-edited or damaged state file): the game
+    # is still guarded, and the hand check names the product on record, not the product that holds the key now.
+    h = base_and_deluxe(tmp_path)
+    seed(h, {"status": "adding", "title": DELUXE})
+    assert h.run() == 1 and not owns(h) and BASE not in h.deku.searches
+    issues = " ".join(h.last_issues())
+    assert f"check {DELUXE} on Deku Deals by hand" in issues and f"check {BASE} on" not in issues
+
+
 # --------------------------------------------------------------------------- review fixes (B3)
 
 DELUXE_SLUG = "alpha-quest-deluxe-edition"
