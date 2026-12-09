@@ -133,6 +133,9 @@ class Config:
     # WSYNC_TA_READ_AFTER (UTC): read the TA collection at the first run past this time each day
     # (just after TA's own daily purchase import); unset = at most once every 24 h.
     ta_read_after: dtime | None = None
+    # WSYNC_TA_WISHLIST_MAX_AGE_DAYS: the stored TA wishlist plans a no-op only while its last live read is younger
+    # than this; an older one is read live once, so a change made on TrueAchievements itself is repaired.
+    ta_wishlist_max_age: timedelta = timedelta(days=7)
     library: bool = True  # run the library step (off with --only deku|ta|collection)
     library_dry_run: bool = True  # LIBRARY_DRY_RUN; a dry run is always dry here too
     library_after: dtime = LIBRARY_AFTER  # WSYNC_LIBRARY_AFTER (UTC): the daily pass starts at the first run past it
@@ -291,6 +294,8 @@ def config_from(argv: list[str], env) -> Config:
         accept_feed_count=accept,
         feed_max_age=max_age,
         ta_read_after=_utc_time(env, "WSYNC_TA_READ_AFTER"),
+        ta_wishlist_max_age=timedelta(days=_seconds_env(env, "WSYNC_TA_WISHLIST_MAX_AGE_DAYS",
+                                                        Config.ta_wishlist_max_age.days)),
         library=a.only in (None, LIBRARY),
         library_dry_run=library_dry,
         library_after=library_after if library_after is not None else LIBRARY_AFTER,
@@ -1127,22 +1132,43 @@ class _Run:
             self._remember_ta_wishlist(lst.current)
 
     def _remember_ta_wishlist(self, entries: dict[str, Entry]) -> None:
-        self.state.ta_wishlist = {"account": self.ta_account,
+        self.state.ta_wishlist = {"account": self.ta_account, "read": self.deps.now().isoformat(),
                                   "rows": {target: e.title for target, e in entries.items()}}
 
     def _load_ta_wishlist(self, lst: _List) -> bool:
-        """Use a complete observation for planning. An absent or invalid snapshot needs a live read."""
+        """Use a complete observation for planning. An absent or invalid snapshot needs a live read, and so does one
+        whose last live read is WSYNC_TA_WISHLIST_MAX_AGE_DAYS old (or has no usable read time): TA is otherwise read
+        only when the Xbox side changes, and a change made on TA itself would never be repaired. A failed read of an
+        old snapshot keeps it (and its read time) for the next run; the failure is an issue as for any read."""
         snapshot = self.state.ta_wishlist
         if lst.enabled and not lst.failed and lst.client is not None and isinstance(snapshot, dict):
             rows = snapshot.get("rows")
             if (snapshot.get("account") == self.ta_account and isinstance(rows, dict)
                     and all(re.fullmatch(r"[1-9][0-9]*(?::[1-9][0-9]*)?", k) and isinstance(title, str)
                             for k, title in rows.items())):
-                lst.current = {k: Entry(k, title) for k, title in rows.items()}
-                self.say(f"ta: using last verified wishlist ({len(rows)} entries)")
-                return True
+                age = self._ta_wishlist_age(snapshot)
+                if age is not None and age < self.cfg.ta_wishlist_max_age:
+                    lst.current = {k: Entry(k, title) for k, title in rows.items()}
+                    self.say(f"ta: using last verified wishlist ({len(rows)} entries, read "
+                             f"{age.total_seconds() / 86400:.1f} days ago)")
+                    return True
+                self.say("ta: last verified wishlist is " + (f"{age.total_seconds() / 86400:.1f} days old"
+                                                              if age is not None else "of unknown age")
+                         + "; reading it live")
+                self._read(lst)
+                if lst.current is None:
+                    self.state.ta_wishlist = snapshot  # not read: keep the old observation for the next run
+                return False
         self._read(lst)
         return False
+
+    def _ta_wishlist_age(self, snapshot: dict) -> timedelta | None:
+        try:
+            read = datetime.fromisoformat(snapshot["read"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        age = self.deps.now() - (read if read.tzinfo else read.replace(tzinfo=timezone.utc))
+        return age if age >= timedelta(0) else None
 
     # ---- 3. verdicts
 

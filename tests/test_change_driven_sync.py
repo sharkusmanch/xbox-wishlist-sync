@@ -59,8 +59,13 @@ def test_settled_runs_make_zero_ta_requests_while_microsoft_publishes_each_day(t
     for elapsed in (timedelta(hours=4), timedelta(days=1), timedelta(days=8)):
         h.now = NOW + elapsed
         write_feed(tmp_path, [dict(record, price=19.99) for record in reversed(records)])
+        reads = h.ta.wishlist_calls
         assert run(h.cfg, deps) == 0
-        assert requests.call_count == baseline
+        # The stored TA wishlist is read live again once it is WSYNC_TA_WISHLIST_MAX_AGE_DAYS (7) old: one request.
+        stale = elapsed >= h.cfg.ta_wishlist_max_age
+        assert h.ta.wishlist_calls == reads + stale
+        assert requests.call_count == baseline + stale
+        baseline = requests.call_count
 
     snapshots = h.gamelib.sent("http://library/v1/sources/xbox-microsoft/snapshot")
     assert [s["generation"] for s in snapshots] == [(NOW + timedelta(days=d)).isoformat() for d in (0, 1, 8)]

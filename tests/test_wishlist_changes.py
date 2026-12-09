@@ -143,3 +143,83 @@ def test_new_xbox_removal_rechecks_a_collision_that_previously_held_removals(tmp
     assert h.run() == 0 and h.ta.writes == [("remove", "102")]
     assert h.ta.wishlist_calls == 3
     assert h.run() == 0 and h.ta.wishlist_calls == 3
+
+
+# --------------------------------------------------------------------------- the cached TA wishlist's age (B4)
+
+def _settled(tmp_path):
+    records = [feed_record("PA", "Alpha Quest"), feed_record("PB", "Beta Saga")]
+    h = basic(tmp_path, dry_run=False, records=records, lists=("ta",))
+    h.metered = True
+    assert h.run() == 0 and set(h.ta.list) == {"101", "102"}
+    return h
+
+
+def test_a_snapshot_younger_than_the_limit_makes_no_ta_request(tmp_path):
+    h = _settled(tmp_path)
+    reads = h.ta.wishlist_calls
+    h.ta.list["777"] = "Stray Game"  # changed on TrueAchievements itself
+    h.now = NOW + timedelta(days=6, hours=23)
+    assert h.run() == 0
+    assert h.ta.wishlist_calls == reads and load_state(h.cfg.state).ta_requests["total"] == 0  # (a new UTC day)
+    assert "777" in h.ta.list
+
+
+def test_an_old_snapshot_is_read_live_once_and_a_change_made_on_ta_is_repaired(tmp_path):
+    h = _settled(tmp_path)
+    reads = h.ta.wishlist_calls
+    h.ta.list["777"] = "Stray Game"
+    h.now = NOW + timedelta(days=7, hours=1)
+    assert h.run() == 0
+    assert ("remove", "777") in h.ta.writes and "777" not in h.ta.list
+    assert h.ta.wishlist_calls == reads + 2  # the forced read and the post-write verification
+    snapshot = load_state(h.cfg.state).ta_wishlist
+    assert snapshot["read"] == h.now.isoformat()
+    h.now += timedelta(days=1)
+    assert h.run() == 0 and h.ta.wishlist_calls == reads + 2
+
+
+@pytest.mark.parametrize("stamp", [None, "not a time", "future"])
+def test_a_snapshot_without_a_usable_read_time_is_read_live(tmp_path, stamp):
+    h = _settled(tmp_path)
+    reads = h.ta.wishlist_calls
+    raw = json.loads(h.cfg.state.read_text())
+    if stamp is None:
+        raw["ta_wishlist"].pop("read")
+    else:
+        raw["ta_wishlist"]["read"] = (NOW + timedelta(days=2)).isoformat() if stamp == "future" else stamp
+    h.cfg.state.write_text(json.dumps(raw))
+    h.now = NOW + timedelta(hours=4)
+    assert h.run() == 0 and h.ta.wishlist_calls == reads + 1
+
+
+def test_a_failed_forced_read_keeps_the_snapshot_and_fails_the_run(tmp_path):
+    from wsync.ta import Unreachable
+
+    h = _settled(tmp_path)
+    before = load_state(h.cfg.state).ta_wishlist
+    writes = list(h.ta.writes)
+    h.ta.fail_read = Unreachable("Cloudflare challenge (HTTP 403)")
+    h.now = NOW + timedelta(days=8)
+    assert h.run() == 1 and h.ta.writes == writes
+    assert load_state(h.cfg.state).ta_wishlist == before and before.get("read") == NOW.isoformat()
+
+
+def test_an_old_snapshot_waits_for_room_in_the_ta_request_budget(tmp_path):
+    h = _settled(tmp_path)
+    before, reads, writes = load_state(h.cfg.state).ta_wishlist, h.ta.wishlist_calls, list(h.ta.writes)
+    h.cfg.ta_budget_wishlist = 0
+    h.now = NOW + timedelta(days=8)
+    assert h.run() == 0
+    assert h.ta.wishlist_calls == reads and h.ta.writes == writes
+    assert load_state(h.cfg.state).ta_wishlist == before
+
+
+def test_ta_wishlist_max_age_setting():
+    from wsync.run import ConfigError, config_from
+
+    assert config_from([], {}).ta_wishlist_max_age == timedelta(days=7)
+    assert config_from([], {"WSYNC_TA_WISHLIST_MAX_AGE_DAYS": "2.5"}).ta_wishlist_max_age == timedelta(days=2.5)
+    for bad in ("-1", "a week"):
+        with pytest.raises(ConfigError):
+            config_from([], {"WSYNC_TA_WISHLIST_MAX_AGE_DAYS": bad})
