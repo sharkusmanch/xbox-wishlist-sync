@@ -352,3 +352,17 @@ def test_ta_wishlist_max_age_must_be_a_sane_number_of_days(bad):
 
     with pytest.raises(ConfigError):
         config_from([], {"WSYNC_TA_WISHLIST_MAX_AGE_DAYS": bad})
+
+
+# --------------------------------------------------------------------------- follow-up: generation choice
+
+@pytest.mark.parametrize("series_date, offered, want", [
+    ("2023-08-01", {"xbox_series", "xbox_one"}, "xbox_one"),  # the copy whose own date agrees (as at 71aea6c)
+    ("2023-08-01", {"xbox_series"}, "xbox_series"),  # only Series offered: accepted on the One copy's date
+    (None, {"xbox_series", "xbox_one"}, "xbox_series"),  # an undated copy keeps its place first (as at 71aea6c)
+])
+def test_the_generation_prefers_a_copy_whose_own_date_does_not_disagree(tmp_path, series_date, offered, want):
+    h = harness(tmp_path, [copy(7, "Alpha Quest", ("xbox-one",), released="2015-08-01"),
+                           copy(7, "Alpha Quest", ("xbox-series",), released=series_date)])
+    h.deku.games["alpha-quest"] = ("Alpha Quest", offered, "2015-08-10")
+    assert h.run() == 0 and owns(h) == [("own", "alpha-quest", "digital", want)]

@@ -125,6 +125,17 @@ def release_conflict(row: LibraryRow, deku_released: str | None) -> str | None:
     return None
 
 
+def _own_date_disagrees(copy, deku_released: str | None) -> bool:
+    """The copy's single date of its own and Deku's date are more than DATE_WINDOW apart. False when either is
+    missing (or Deku's can't be read: `release_conflict` has already decided on it)."""
+    if len(copy.dates) != 1 or not deku_released:
+        return False
+    try:
+        return abs(date.fromisoformat(next(iter(copy.dates))) - date.fromisoformat(deku_released)) > DATE_WINDOW
+    except ValueError:
+        return False
+
+
 def match_title(row: OwnedRow) -> str:
     """The title to search and match with: TA's trailing "(Xbox 360)" tag dropped from a 360 row."""
     if row.platform == X360:
@@ -575,6 +586,7 @@ class _Step:
             if conflict:
                 return self._record(row, NONE, None, conflict)
             target = None
+            eligible = []
             for copy in row.licensed:
                 if copy.platform not in TARGET or TARGET[copy.platform] not in it.offered:
                     continue
@@ -582,9 +594,15 @@ class _Step:
                     continue
                 if not self.override and len(copy.dates) > 1:
                     continue  # its release is ambiguous
-                target = TARGET[copy.platform]
-                fmt = deku_format(copy.media)
-                break
+                eligible.append(copy)
+            # The game passed the release check; the generation is the first copy whose own date doesn't disagree with
+            # Deku's (undated, or within DATE_WINDOW), as before the check was made per game. Only when every eligible
+            # copy's own date disagrees (the agreeing date is on a copy the item doesn't offer) is it the first copy.
+            chosen = next((c for c in eligible if self.override or not _own_date_disagrees(c, it.released)),
+                          eligible[0] if eligible else None)
+            if chosen is not None:
+                target = TARGET[chosen.platform]
+                fmt = deku_format(chosen.media)
         else:
             target = choose_platform(row.platform, it.offered)
         if target is None and isinstance(row, LibraryRow):
