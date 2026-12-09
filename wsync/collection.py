@@ -101,6 +101,30 @@ def confirms_360(ta_released: str | None, deku_released: str | None) -> bool:
     return abs(ta - deku) <= DATE_WINDOW
 
 
+def release_conflict(row: LibraryRow, deku_released: str | None) -> str | None:
+    """Why the Deku item can't be this Game Library game by its release, or None. Decided for the game, never
+    per generation: a contradiction on any Series/One copy rejects the item for every copy.
+      - A copy with exactly one date (the TrueAchievements seed's) and a dated Deku item: they must agree within
+        DATE_WINDOW.
+      - No such copy: the export's IGDB `release_year` (first release on any platform) when present; Deku's Xbox
+        year must be it or the year after (a later port). Absent / null: no check (as before the field existed).
+    A Deku item with no release date (TBA, preorders) passes: preorders are added (owner decision, 2026-12-08)."""
+    dated = sorted({d for c in row.licensed if c.platform in TARGET and len(c.dates) == 1 for d in c.dates})
+    if not deku_released or (not dated and row.release_year is None):
+        return None
+    try:
+        deku = date.fromisoformat(deku_released)
+    except ValueError:
+        return f"Deku's release date {deku_released!r} can't be compared"
+    for released in dated:
+        if abs(date.fromisoformat(released) - deku) > DATE_WINDOW:
+            return f"Deku's Xbox release {deku_released} doesn't match the owned copy's {released}"
+    if not dated and not row.release_year <= deku.year <= row.release_year + 1:
+        return (f"Deku's Xbox release {deku_released} doesn't fit the game's first release year "
+                f"{row.release_year} (or the year after)")
+    return None
+
+
 def match_title(row: OwnedRow) -> str:
     """The title to search and match with: TA's trailing "(Xbox 360)" tag dropped from a 360 row."""
     if row.platform == X360:
@@ -521,22 +545,17 @@ class _Step:
             return self._recheck(row, it)
         fmt = deku_format(row.media)
         if isinstance(row, LibraryRow) and row.platform != X360:
+            conflict = None if self.override else release_conflict(row, it.released)
+            if conflict:
+                return self._record(row, NONE, None, conflict)
             target = None
             for copy in row.licensed:
                 if copy.platform not in TARGET or TARGET[copy.platform] not in it.offered:
                     continue
                 if copy.platform != row.platform and (self.override or any(k in self.overrides for k in copy.legacy_ids)):
                     continue
-                if not self.override and copy.dates:
-                    if len(copy.dates) != 1:
-                        continue
-                    if it.released:
-                        try:
-                            delta = date.fromisoformat(next(iter(copy.dates))) - date.fromisoformat(it.released)
-                        except ValueError:
-                            continue
-                        if abs(delta) > DATE_WINDOW:
-                            continue
+                if not self.override and len(copy.dates) > 1:
+                    continue  # its release is ambiguous
                 target = TARGET[copy.platform]
                 fmt = deku_format(copy.media)
                 break

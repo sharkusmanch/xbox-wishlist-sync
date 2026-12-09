@@ -11,6 +11,7 @@ from .xbox import XboxError
 
 PLATFORMS = {"xbox-series": "xbox-series-x-s", "xbox-one": "xbox-one", "xbox-360": "xbox-360"}
 MEDIA = {"digital": "Digital", "disc-to-digital": "Disc-to-Digital", "disc": "Disc", "unknown": ""}
+YEARS = range(1950, 2101)  # a sane IGDB first-release year; anything else is a malformed row
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,8 @@ class LibraryRow(OwnedRow):
     # Negative keys are private to Game Library games, disjoint from historical positive TA IDs.
     legacy_ids: tuple[int, ...] = ()
     licensed: tuple[License, ...] = ()
+    # IGDB's first release year on any platform (export v0.9.0+); None when absent, null or unknown.
+    release_year: int | None = None
 
 
 def _positive(value):
@@ -44,6 +47,7 @@ def read_collection(http, url, token) -> list[LibraryRow]:
         raise ValueError("incomplete Game Library collection")
     copies = defaultdict(list)
     associations = defaultdict(set)
+    years = defaultdict(set)
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("invalid Game Library collection row")
@@ -57,12 +61,18 @@ def read_collection(http, url, token) -> list[LibraryRow]:
             raise ValueError("invalid Game Library collection row")
         if released is not None:
             date.fromisoformat(released)
+        year = row.get("release_year")
+        if year is not None and (type(year) is not int or year not in YEARS):
+            raise ValueError("invalid Game Library collection row")
+        years[gid].add(year)
         for platform in platforms:
             if ta_id:
                 associations[ta_id].add((gid, title, platform))
             copies[gid].append((platform, fmt, title, released, ta_id))
     output = []
     for gid, options in sorted(copies.items()):
+        if len(years[gid]) != 1:
+            raise ValueError("invalid Game Library collection row")  # one game, one IGDB year
         # Keep platform, format and release date from the same copy. Digital first for dual-format games.
         options.sort(key=lambda c: (list(PLATFORMS).index(c[0]), list(MEDIA).index(c[1]),
                                     c[2], c[3] is None, c[3] or ""))
@@ -76,7 +86,7 @@ def read_collection(http, url, token) -> list[LibraryRow]:
         first = licensed[0]
         released = next(iter(first.dates)) if len(first.dates) == 1 else None
         output.append(LibraryRow(-gid, title, first.platform, "Owned", first.media, released,
-                                 first.legacy_ids, tuple(licensed)))
+                                 first.legacy_ids, tuple(licensed), next(iter(years[gid]))))
     return output
 
 

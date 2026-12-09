@@ -1,13 +1,19 @@
 import pytest
 
-from test_collection_step import GAMES, live, owns
+from test_collection_step import GAMES, cache, live, owns
 from wsync.gamelib_collection import read_collection
 from wsync.run import config_from
 
 
-def copy(game_id, title, platforms=("xbox-one",), fmt="digital", ta_id=None):
-    return {"game_id": game_id, "title": title, "platforms": list(platforms), "format": fmt,
-            "released": None, "ta_id": ta_id}
+ABSENT = object()
+
+
+def copy(game_id, title, platforms=("xbox-one",), fmt="digital", ta_id=None, released=None, release_year=ABSENT):
+    row = {"game_id": game_id, "title": title, "platforms": list(platforms), "format": fmt,
+           "released": released, "ta_id": ta_id}
+    if release_year is not ABSENT:
+        row["release_year"] = release_year
+    return row
 
 
 class Export:
@@ -144,3 +150,79 @@ def test_conflicting_release_date_excludes_the_offered_generation(tmp_path, plat
     h = harness(tmp_path, rows)
     h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_one"}, "2023-08-01")
     assert h.run() == 0 and not owns(h)
+
+
+# --------------------------------------------------------------------------- release-date check (B1)
+
+def test_a_dated_copy_that_contradicts_deku_rejects_every_generation(tmp_path):
+    # The undated Series copy used to be accepted after the dated One copy failed the check.
+    h = harness(tmp_path, [copy(7, "Alpha Quest", ("xbox-series",)),
+                           copy(7, "Alpha Quest", ("xbox-one",), released="2015-08-01")])
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_series", "xbox_one"}, "2023-08-01")
+    assert h.run() == 0 and not owns(h)
+    entry = cache(h)["-7"]
+    assert entry["status"] == "none"
+    assert "2015-08-01" in entry["reason"] and "2023-08-01" in entry["reason"]
+
+
+def test_undated_series_copy_with_an_agreeing_dated_one_copy_is_added(tmp_path):
+    # Persona 3 Reload shape: the One copy's date confirms the item; the Series licence is chosen as before.
+    h = harness(tmp_path, [copy(7, "Alpha Quest", ("xbox-series",)),
+                           copy(7, "Alpha Quest", ("xbox-one",), released="2024-02-02")])
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_series", "xbox_one"}, "2024-02-10")
+    assert h.run() == 0 and owns(h) == [("own", "alpha-quest", "digital", "xbox_series")]
+
+
+@pytest.mark.parametrize("deku_date, added", [("2019-03-01", True), ("2020-06-01", True), ("2023-01-01", False),
+                                              ("2010-01-01", False), (None, True)])
+def test_undated_game_is_checked_against_the_release_year(tmp_path, deku_date, added):
+    h = harness(tmp_path, [copy(7, "Alpha Quest", ("xbox-series",), release_year=2019)])
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_series"}, deku_date)
+    assert h.run() == 0
+    assert owns(h) == ([("own", "alpha-quest", "digital", "xbox_series")] if added else [])
+    if not added:
+        entry = cache(h)["-7"]
+        assert entry["status"] == "none" and "2019" in entry["reason"] and deku_date in entry["reason"]
+
+
+@pytest.mark.parametrize("release_year", [ABSENT, None])
+def test_without_a_release_year_an_undated_game_keeps_todays_result(tmp_path, release_year):
+    h = harness(tmp_path, [copy(7, "Alpha Quest", ("xbox-series",), release_year=release_year)])
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_series"}, "2010-01-01")
+    assert h.run() == 0 and owns(h) == [("own", "alpha-quest", "digital", "xbox_series")]
+
+
+@pytest.mark.parametrize("released, release_year", [("2026-12-10", 2026), (None, 2026), (None, ABSENT)])
+def test_a_paid_unreleased_game_is_still_added(tmp_path, released, release_year):
+    # Owner decision 2026-12-08: preorders belong in the Deku collection (no future-date guard).
+    h = harness(tmp_path, [copy(7, "Alpha Quest", ("xbox-series",), released=released, release_year=release_year)])
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_series"}, "2026-12-10")
+    assert h.run() == 0 and owns(h) == [("own", "alpha-quest", "digital", "xbox_series")]
+
+
+@pytest.mark.parametrize("rows", [
+    [copy(7, "Alpha Quest", ("xbox-series",)), copy(7, "Alpha Quest", ("xbox-series",), released="2015-08-01")],
+    [copy(7, "Alpha Quest", ("xbox-series",), release_year=2010)],
+])
+def test_an_override_still_forces_the_add(tmp_path, rows):
+    h = harness(tmp_path, rows, {"collection": {"game:7": {"deku": "alpha-quest"}}})
+    h.deku.games["alpha-quest"] = ("Alpha Quest", {"xbox_series"}, "2023-08-01")
+    assert h.run() == 0 and owns(h) == [("own", "alpha-quest", "digital", "xbox_series")]
+
+
+def test_release_year_is_carried_per_game():
+    rows = read_collection(Export([copy(7, "Alpha", release_year=2019), copy(8, "Beta", release_year=None),
+                                   copy(9, "Gamma")]), "http://library", "test-read")
+    assert [r.release_year for r in rows] == [2019, None, None]
+
+
+@pytest.mark.parametrize("bad", ["2019", 2019.0, True, 0, 1800, 3000, [2019]])
+def test_malformed_release_year_fails_the_read(bad):
+    with pytest.raises(ValueError):
+        read_collection(Export([copy(7, "Alpha", release_year=bad)]), "http://library", "test-read")
+
+
+def test_conflicting_release_years_for_one_game_fail_the_read():
+    with pytest.raises(ValueError):
+        read_collection(Export([copy(7, "Alpha", release_year=2019),
+                                copy(7, "Alpha", ("xbox-series",), release_year=2020)]), "http://library", "test-read")
