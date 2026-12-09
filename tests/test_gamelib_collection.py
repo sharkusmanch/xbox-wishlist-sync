@@ -345,3 +345,10 @@ def test_xbox_360_library_rows_keep_their_own_check(tmp_path, deku_date, added):
     assert h.run() == 0
     assert owns(h) == ([("own", "alpha-quest", "digital", "xbox_one")] if added else [])
 
+
+@pytest.mark.parametrize("bad", ["inf", "-inf", "nan", "1e10", "36501"])
+def test_ta_wishlist_max_age_must_be_a_sane_number_of_days(bad):
+    from wsync.run import ConfigError
+
+    with pytest.raises(ConfigError):
+        config_from([], {"WSYNC_TA_WISHLIST_MAX_AGE_DAYS": bad})

@@ -238,6 +238,19 @@ def _seconds_env(env, name: str, default: float) -> float:
     return value
 
 
+MAX_DAYS = 36500.0  # a hundred years: anything longer is a typo, not a setting
+
+
+def _days_env(env, name: str, default: timedelta) -> timedelta:
+    """Days (0 to MAX_DAYS, fractions allowed) from the environment; `default` when unset or empty."""
+    if not (env.get(name) or "").strip():
+        return default
+    value = _seconds_env(env, name, 0.0)  # a number, 0 or more, not NaN
+    if value > MAX_DAYS:  # also inf, which timedelta can't hold
+        raise ConfigError(f"{name} must be at most {MAX_DAYS:.0f} days")
+    return timedelta(days=value)
+
+
 def config_from(argv: list[str], env) -> Config:
     p = argparse.ArgumentParser(
         prog="python -m wsync",
@@ -294,8 +307,7 @@ def config_from(argv: list[str], env) -> Config:
         accept_feed_count=accept,
         feed_max_age=max_age,
         ta_read_after=_utc_time(env, "WSYNC_TA_READ_AFTER"),
-        ta_wishlist_max_age=timedelta(days=_seconds_env(env, "WSYNC_TA_WISHLIST_MAX_AGE_DAYS",
-                                                        Config.ta_wishlist_max_age.days)),
+        ta_wishlist_max_age=_days_env(env, "WSYNC_TA_WISHLIST_MAX_AGE_DAYS", Config.ta_wishlist_max_age),
         library=a.only in (None, LIBRARY),
         library_dry_run=library_dry,
         library_after=library_after if library_after is not None else LIBRARY_AFTER,
