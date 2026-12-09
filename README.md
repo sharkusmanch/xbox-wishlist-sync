@@ -208,9 +208,9 @@ is used when the item lists it, otherwise the other Xbox platform the item lists
 An override applies to the whole game (its Series and One rows). An invalid `collection` object
 fails the collection step only; the wishlist step runs as usual.
 
-With `COLLECTION_SOURCE=game-library` the keys are `game:<id>`, one per owned product of a game (see
-"Editions and bundles" under the Deku collection step); a TA id still applies to the product whose
-copy carried it.
+With `COLLECTION_SOURCE=game-library` the keys are `game:<id>`: a product's own id, or the game's
+`game:<game_id>` (see "Editions and bundles" under the Deku collection step). A TA id still applies to
+the product whose copy carried it, and an override there reaches one product row, not the whole game.
 
 The file may also carry a `"library"` object for the library step, keyed by Microsoft Store
 product id (the `productId` shown in the step's Vikunja tasks):
@@ -456,9 +456,12 @@ Game Library evaluates source readiness and exports confirmed Xbox ownership in 
 An unavailable source, failed request or malformed response stops collection additions for the run.
 Deku's own item read, write-ahead guard, verification, pacing and per-run lookup budget apply to each addition.
 
-Game Library rows use `game:<id>` in the collection overrides: the id the review shows for the row (a game
-with several owned products has one row and one id per product, see "Editions and bundles" below). Existing
-TA overrides also apply when the export identifies the legacy TA row. One/Series additions require an owned
+Game Library rows use `game:<id>` in the collection overrides (a game with several owned products has
+one row and one id per product, see "Editions and bundles" below). A row's id is printed only where the
+row has no match: in the Unmatched list of the dry-run review (and of the Xbox 360 dry-run review), and,
+dry or live, on the log line of the run that looked the row up
+(`collection: <title> [<platform>] -> no match: not found [override id game:<n>]`; the next try is 7 days
+later). Existing TA overrides also apply when the export identifies the legacy TA row. One/Series additions require an owned
 generation offered by the Deku item. Same-name Game Library releases require an explicit Deku slug. Xbox 360
 follows the release-date check described below. For a read-only count (games, products) using only the Game
 Library endpoint, run `python -m wsync.gamelib_collection` with the service URL and read token.
@@ -481,8 +484,9 @@ game, before any generation is chosen:
 - A Deku item with no release date (TBA) passes. **Preorders belong in the collection** (owner
   decision, 2026-12-08): a paid game that is not out yet is added, and there is deliberately no
   "future release date" guard.
-- A `collection` override for the game skips the check, as before. The generation is still one the
-  Deku item offers and a copy licenses.
+- A `collection` override slug skips the check for the row it reaches, and for that row only: another
+  product row of the same game is still checked. The generation is still one the Deku item offers and
+  a copy of that row licenses.
 
 **Titles.** The Deku search and the exact-title comparison use the export title without a trailing
 platform phrase ("Tales of Arise (Xbox Series X|S)", "The Quarry for Xbox Series X|S", "Mafia III for
@@ -503,24 +507,37 @@ owning "Foo", nor the reverse; the two are never merged, and neither is looked u
   normalised (case, accents, "®", curly quotes, punctuation) and without a trailing platform phrase are
   one product ("Foo", "FOO®", "Foo (Xbox Series X|S)"). Any other title is another product: "Foo Deluxe
   Edition", "Foo Remastered", and also a spelling that normalises differently ("FARCRY 6" beside "Far Cry®
-  6"). Each product is one row, built from its own copies (generations, formats, dates, legacy TA ids).
-  The release check above stays per game: every row carries the game's dates and `release_year`.
+  6"). Each product is one row. The row takes the title of its first copy (Series before One before 360,
+  digital before disc), and only the copies spelled exactly like that title give the row its licences
+  (generations, formats, dates, legacy TA ids): a copy of the same product under another spelling adds
+  none. The release check above stays per game: every row carries the game's dates and `release_year`.
 - **No fallback.** A product is added only on a Deku item with its exact title. An edition Deku does not
   list stays "not found" (retried after 7 days), even when the base game is in the collection; it is
   never searched or matched under a sibling's title, or with the edition words stripped.
-- **Ids.** A game's primary product is the one with the shortest normalised title (normally the base
-  game), whatever the platform, format or order of its copies; its id is `game:<game_id>`. Every other
-  product has an id of its own, made from the game id and the product's normalised title: a longer
-  number whose last seven digits are the game id, shown as `game:<number>` in the review. It does not
-  change when the game's other products come and go; a product's id changes only when the product
-  itself becomes, or stops being, the primary. A `game_id` of 10,000,000 or more, or two products of
-  one game with the same id, fails the whole read.
-- **Overrides.** A product is addressed by its own id, and by the legacy TA id of its copy. `"skip"` on
-  `game:<game_id>` skips every product of the game; a slug on `game:<game_id>` applies to the primary
-  product only.
-- **Cache.** An outcome stored under a game's id for another product (the primary changed) is ignored,
-  so the new primary gets a lookup of its own instead of counting as "already" through the other
-  product's item. An add that may have left an entry (`adding` / `partial`) still guards the id.
+- **Product ids.** Every product has an id of its own, made from the game id and the product's
+  normalised title: a long number whose last seven digits are the game id, written `game:<number>`. It
+  depends on nothing else, so it stays the same when the game's other products come and go and when the
+  product becomes or stops being the game's primary product; it changes only if the export moves the
+  product to another game id or retitles it beyond what normalising removes. It is the id printed for
+  a row with no match (see above); nothing prints the id of a row that matched. A `game_id` of
+  10,000,000 or more, or two products of one game with the same id, fails the whole read.
+- **The game's key.** `game:<game_id>` is the game, not a product. The game's primary product is the one
+  with the shortest normalised title (normally the base game), whatever the platform, format or order of
+  its copies. It changes when a shorter-titled product is bought, or when the primary leaves the export.
+- **Overrides.** An override on a product's id reaches that product and stays with it. `"skip"` on
+  `game:<game_id>` skips every product of the game. A slug on `game:<game_id>` goes to whichever product
+  is the primary at the time, so it moves when the primary changes: write a slug on the product's id.
+  A legacy TA id reaches the product whose copy carried it (on the row's first generation; on its other
+  generation it only keeps that generation from being chosen). Two different slugs reaching one row
+  (say, one on the game's key and one on the primary's product id) skip that row. Each run logs one
+  line naming the override keys that reach no row (`` `collection` overrides that reach no Game Library
+  row: … ``), and nothing when every key reaches one.
+- **Cache.** Outcomes are stored under the game's key for the primary product and under the product's
+  id for every other product. An outcome stored under the game's key for another product (the primary
+  changed) is ignored, so the new primary gets a lookup of its own instead of counting as "already"
+  through the other product's item. An add that may have left an entry (`adding` / `partial`) still
+  guards the key, whichever product holds it. Once settled it is recorded for the product that started
+  it, and the "check … by hand" message names that product.
 
 The TrueAchievements source below is not the live source and keeps its own grouping (rows whose titles
 differ only by edition noise are one game, with the search fallback).
@@ -621,7 +638,9 @@ on Deku Deals by hand" (pinged once) and the step stops there. The message says 
 page shows a new entry since the add (set it to Xbox by hand) or none (the create most likely left
 nothing: add it by hand on Xbox if it is missing). A `collection` override can skip the game or
 point it at another item, but the item itself stays on the list until its page (or the share page)
-shows an Xbox entry; the dry-run review task lists every such item under "Check by hand".
+shows an Xbox entry; the dry-run review task lists every such item under "Check by hand". With the
+Game Library source the record and the message are for the product whose add it was, which need not
+be the product holding the game's key by then (see "Editions and bundles").
 
 ## Shrink-guard recovery
 

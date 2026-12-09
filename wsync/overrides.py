@@ -20,15 +20,18 @@ TrueAchievements game id (a positive integer, as a string):
     "collection": {"12345": {"deku": "some-slug"}, "67890": {"deku": "skip"}}
 
 With the Game Library source (COLLECTION_SOURCE=game-library) a row is one owned product of a game (the base
-game, an edition, a bundle), keyed "game:<id>" with the id the review shows for it:
+game, an edition, a bundle) and the keys are "game:<id>":
 
-    "collection": {"game:7": {"deku": "skip"}, "game:12345670000008": {"deku": "some-slug"}}
+    "collection": {"game:12345670000008": {"deku": "some-slug"}, "game:7": {"deku": "skip"}}
 
-- "game:<game id>": the game's primary product (the shortest normalised title, normally the base game). "skip"
-  there skips every product of that game; a slug applies to the primary product only.
-- "game:<a longer number, whose last seven digits are the game id>": one other product of a game. A slug or
-  "skip" applies to that product alone.
+- "game:<product id>": one product. The id is a long number whose last seven digits are the game id; it stays the
+  same whichever product is the game's primary. The step prints it only for a row with no match: in the dry-run
+  reviews' Unmatched lists, and on the "-> no match ... [override id game:<n>]" log line of the run that looked
+  the row up (dry or live). A slug or "skip" there stays with that product.
+- "game:<game id>": the game. "skip" skips every product of it. A slug goes to whichever product is the primary
+  (the shortest normalised title) at the time, so it moves when the primary changes: use the product id for a slug.
 - A TrueAchievements game id still applies to the Game Library product whose copy carried it.
+- Two different slugs reaching one row skip that row. Keys that reach no row are named in one log line a run.
 
 `load_overrides` ignores that key; `load_collection_overrides` reads it.
 
@@ -118,7 +121,7 @@ def load_overrides(path: Path) -> dict[str, dict]:
 
 def load_collection_overrides(path: Path) -> dict[int, dict]:
     """The "collection" object: TrueAchievements game id -> {"deku": slug | "skip"}. A "game:<id>" key (a Game
-    Library row, any positive integer) is returned as -id, the row's key."""
+    Library product or game, any positive integer) is returned as -id."""
     section = _read(path).get(COLLECTION_KEY)
     if section is None:
         return {}
