@@ -866,6 +866,19 @@ def test_overrides_that_reach_no_row_are_listed(tmp_path, caplog):
     assert said[0].levelno == logging.INFO
 
 
+def test_a_ta_id_on_a_rows_other_generation_is_not_listed_as_unreached(tmp_path, caplog):
+    # TA id 13 is on the One copy of a row whose first copy is the Series one. It is not one of the row's keys, but it
+    # acts on the row (the One generation is not chosen: `test_legacy_skip_excludes_the_alternate_generation`), so the
+    # run must not call it an override that reaches nothing.
+    caplog.set_level(logging.INFO)
+    rows = [copy(7, BASE, ta_id=13), copy(7, BASE, ("xbox-series",), ta_id=14)]
+    h = harness(tmp_path, rows, {"collection": {"13": {"deku": "skip"}, "15": {"deku": "skip"}}})
+    h.deku.games["alpha-quest"] = (BASE, {"xbox_one"}, "2015-08-01")
+    assert h.run() == 0 and not owns(h)
+    assert [r.getMessage() for r in caplog.records if "reach no" in r.getMessage()] == [
+        "collection: `collection` overrides that reach no Game Library row: 15"]
+
+
 def test_the_ta_source_lists_no_unreached_overrides(tmp_path, caplog):
     from test_collection_step import row
 

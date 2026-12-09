@@ -715,8 +715,11 @@ def _started_as(row: OwnedRow, guard: dict | None, record: dict) -> str:
 
 def _unreached(rows, overrides) -> list[str]:
     """The `collection` override keys that reach no Game Library row, as the file writes them (TA ids, then
-    `game:<n>`): a product or game no longer in the export, an id that never was one, a TA id no row carries."""
+    `game:<n>`): a product or game no longer in the export, an id that never was one, a TA id no row carries.
+    A TA id on a row's other generation is not one of the row's keys but keeps that generation from being chosen
+    (`_Step.lookup`), so it counts as reaching the row."""
     reached = {key for row in rows for key in (row.ta_id, row.product_id, *row.legacy_ids)}
+    reached |= {key for row in rows for copy in row.licensed for key in copy.legacy_ids}
     return [f"game:{-key}" if key < 0 else str(key)
             for key in sorted(set(overrides) - reached, key=lambda key: (key < 0, abs(key)))]
 
