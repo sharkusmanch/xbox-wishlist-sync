@@ -68,7 +68,7 @@ read keeps the old snapshot and its read time. The Xbox and Steam wishlist calen
 | `WSYNC_OVERRIDES` | Manual match overrides, JSON (default `/config/overrides.json`) |
 | `WSYNC_FEED_MAX_AGE_HOURS` | Oldest feed accepted, by file mtime (default 6) |
 | `WSYNC_TA_READ_AFTER` | `HH:MM` (UTC): read the TA collection once a day, at the first run past this time (set it just after TA's daily purchase import); a read from before the last such time, e.g. after downtime, is redone at the next run. Unset: at most once every 24 h |
-| `WSYNC_TA_WISHLIST_MAX_AGE_DAYS` | Days (default 7, fractions allowed, 0 = every run) after which the stored TA wishlist is read live once even when the Xbox side has not changed (see "Running") |
+| `WSYNC_TA_WISHLIST_MAX_AGE_DAYS` | Days (default 7, fractions allowed, 0 = every run, at most 36500) after which the stored TA wishlist is read live once even when the Xbox side has not changed (see "Running") |
 | `WSYNC_ACCEPT_FEED_COUNT` | Shrink-guard recovery, see below (same as `--accept-feed-count`) |
 | `DEKU_EMAIL`, `DEKU_PASSWORD`, `DEKU_WISHLIST_ID` | Deku Deals account |
 | `TA_GAMERTAG`, `TA_PASSWORD`, `FLARESOLVERR_URL` | TrueAchievements account, and a FlareSolverr v3 `/v1` endpoint used only for Cloudflare clearances (see below) |
@@ -462,11 +462,13 @@ check described below. For a read-only count using only the Game Library endpoin
 (the game is recorded as `none` with the reason, retried after 7 days). The check is made once for the
 game, before any generation is chosen:
 
-- If any One/Series copy carries exactly one release date (today these come only from the
-  TrueAchievements seed) and the Deku item has a release date, they must agree within 31 days. One
-  copy that disagrees rejects the item for every generation: an undated copy of the other generation
-  can no longer get past it.
-- If no copy is dated, the export's `release_year` (Game Library v0.9.0+: IGDB's first release on any
+- The game's dates are those of every Xbox One/Series row of the game, whatever the row's title
+  ("FARCRY 6" and "Far Cry® 6", "Foo" and "Foo (Xbox Series X|S)"); today they come only from the
+  TrueAchievements seed. If there are any and the Deku item has a release date, Deku's date must
+  agree with one of them within 31 days, or the item is rejected for every generation: an undated
+  copy, or one under another title, can't get past it. (A copy with two dates of its own is never
+  the one added, but its dates count.)
+- If the game has no date, the export's `release_year` (Game Library v0.9.0+: IGDB's first release on any
   platform) is used: Deku's Xbox release year must be that year or the next (a later Xbox port is
   normal). Earlier, or more than a year later, rejects the item. When the field is absent (a v0.8.0
   service) or null (IGDB has no date), there is no check, as before. A `release_year` that is not a
@@ -481,7 +483,10 @@ game, before any generation is chosen:
 platform phrase ("Tales of Arise (Xbox Series X|S)", "The Quarry for Xbox Series X|S", "Mafia III for
 XBOX One", "… - Xbox Series X|S"; the library step's patterns). A platform word that is part of the name
 ("… One" with no "Xbox") stays. The phrase never picks the generation: the copy's licence does. The
-"already in the collection" check still needs the exact export title.
+"already in the collection" check still needs the exact export title. The search keeps the store's
+spelling ("&", symbols); the comparison is on the normalised title. Two different games whose titles
+are equal once the phrase is dropped ("Foo" and "Foo (Xbox Series X|S)") both need an explicit slug
+override, as two same-named games do.
 
 **Editions (undecided).** A base game and its edition (e.g. "Foo" and "Foo Deluxe Edition") are separate
 games in the export and are matched separately, each needing its exact Deku title. Whether one purchase
