@@ -860,7 +860,8 @@ def _record_entries(run, state, now: datetime, items: list, orders: list, catalo
     except Exception as e:  # noqa: BLE001 - the outbox never fails the step
         outbox.read_failed(state, outbox.MICROSOFT, now.isoformat(), "microsoft-read", "EntriesFailed")
         run.say(f"library: the Microsoft read's per-product entries could not be built ({type(e).__name__}); "
-                "not recorded for delivery", logging.WARNING)
+                "no new snapshot is recorded for delivery (an earlier one may still be pending)",
+                logging.WARNING)
         return
     outbox.read_ok(state, outbox.MICROSOFT, now.isoformat(), entries=entries, completeness=completeness)
 
