@@ -440,3 +440,42 @@ def test_an_order_whose_lines_are_not_a_list_is_one_unaccounted_record():
     items, orders, catalog = _mixed()
     _, acc = product_entries(items, orders + [{"orderState": "Purchased", "orderLineItems": "x"}], catalog)
     assert acc["inputs"] == acc["accounted"] + 1
+
+
+def test_one_product_with_an_active_and_a_revoked_licence_is_owned_once():
+    items = [_lic("L1", orderId="O1", acquiredDate="2024-03-01T00:00:00Z"),
+             _lic("L1", status="Revoked", acquiredDate="2023-01-01T00:00:00Z")]
+    orders = [{"orderId": "O1", "orderState": "Purchased", "orderLineItems": [{"productId": "L1", "totalAmount": 10}]}]
+    catalog = {"L1": prod("L1", "Delta Vale")}
+    games = owned_games(items, orders, catalog)
+    assert [(g.pids, g.evidence, g.acquisition, g.acquired) for g in games] == [
+        (("L1",), "paid", "bought", "2024-03-01T00:00:00+00:00")]  # the Revoked licence's older date is not used
+    entries, acc = product_entries(items, orders, catalog)
+    assert [(e["key"], e["fields"]["acquired"]) for e in entries] == [("L1", "2024-03-01T00:00:00+00:00")]
+    assert acc["inputs"] == acc["accounted"] == 3
+
+
+def test_a_refunded_order_line_leaves_an_active_licence_owning_the_product_with_an_unknown_order():
+    items = [_lic("R1", orderId="O1")]
+    orders = [{"orderId": "O1", "orderState": "Purchased", "orderLineItems": [
+        {"productId": "R1", "totalAmount": 10, "billingState": "Refunded"}]}]
+    catalog = {"R1": prod("R1", "Foxtrot Glen")}
+    games = owned_games(items, orders, catalog)
+    assert [(g.pids, g.evidence, g.acquisition) for g in games] == [(("R1",), "unknown-order", "bought")]  # the refunded line is not a kept line: the order looks missing
+    entries, acc = product_entries(items, orders, catalog)
+    assert [(e["key"], e["fields"]["evidence"], e["fields"]["acquisition"]) for e in entries] == [
+        ("R1", "unknown-order", "bought")]
+    assert acc["inputs"] == acc["accounted"] == 2 and acc["dropped"] == {"line-not-kept": 1}
+
+
+def test_a_non_dict_order_line_is_skipped_by_the_entries_and_unaccounted():
+    items = [_lic("N1", orderId="O1")]
+    orders = [{"orderId": "O1", "orderState": "Purchased", "orderLineItems": [
+        {"productId": "N1", "totalAmount": 10}, "junk"]}]
+    catalog = {"N1": prod("N1", "Hotel Reach")}
+    _, base = product_entries(items, [dict(orders[0], orderLineItems=orders[0]["orderLineItems"][:1])], catalog)
+    entries, acc = product_entries(items, orders, catalog)
+    assert [e["key"] for e in entries] == ["N1"]
+    assert acc["inputs"] == acc["accounted"] + 1 and acc["accounted"] == base["accounted"]
+    with pytest.raises(AttributeError):  # `owned_games` does not skip it: the library step records MalformedData
+        owned_games(items, orders, catalog)
