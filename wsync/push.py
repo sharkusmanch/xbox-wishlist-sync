@@ -43,10 +43,10 @@ class PushResult:
     warnings: list[str] = field(default_factory=list)
 
 
-def run_push_step(run, http, state, cfg, now: datetime) -> PushResult:
+def run_push_step(run, http, state, cfg) -> PushResult:
     """Deliver each source's pending snapshot and failure report through `http` to `cfg.game_library_url` (a
-    trailing slash tolerated), marking the outbox as the service answers. `now` is the run's time: a snapshot's and
-    a failure's times are the outbox's own, never it. A network error (XboxError from the transport) is a warning.
+    trailing slash tolerated), marking the outbox as the service answers. A snapshot's and a failure's times are
+    the outbox's own, never the run's. A network error (XboxError from the transport) is a warning.
     Any other exception while handling a source is one warning naming the source and the exception's class; that
     source's slot stays as it is and the next source is still handled. No request starts past the write deadline,
     and the first network failure ends the step: each a single warning, the rest left pending for the next run."""

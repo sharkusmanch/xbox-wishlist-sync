@@ -1082,7 +1082,7 @@ class _Run:
             self.say(f"push: client setup failed ({type(e).__name__})", logging.WARNING)
             return
         try:
-            run_push_step(self, http, self.state, cfg, self.deps.now())
+            run_push_step(self, http, self.state, cfg)
         except Exception as e:  # noqa: BLE001 - never let the step change the run
             self.say(f"push: step aborted by an unexpected error ({type(e).__name__})", logging.WARNING)
         try:
