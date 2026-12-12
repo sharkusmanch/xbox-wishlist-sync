@@ -396,3 +396,19 @@ def test_microsoft_only_push_skips_the_pending_trueachievements_snapshot_and_fai
     assert h.run() == 0
     assert [(method, url) for method, url, _, _ in lib.calls] == [("PUT", MS_SNAPSHOT)]
     assert load_state(h.cfg.state).outbox[outbox.TA] == state.outbox[outbox.TA]
+
+
+def test_a_microsoft_generation_without_entries_warns_each_run_and_changes_nothing(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    state = State()
+    outbox.read_ok(state, outbox.MICROSOFT, NOW.isoformat())  # a generation, but no entries or completeness
+    before = dict(outbox.slot(state, outbox.MICROSOFT))
+    h = push_only(tmp_path, state)
+    lib = wire(h)
+    for n in range(2):  # nothing clears it: the same warning on every run
+        caplog.clear()
+        h.now = NOW + n * H
+        assert h.run() == 0
+        assert warnings(caplog) == ["push: xbox-microsoft: the pending generation has no entries; snapshot not sent"]
+        assert lib.calls == []
+        assert outbox.slot(load_state(h.cfg.state), outbox.MICROSOFT) == before
