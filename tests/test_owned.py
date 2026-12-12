@@ -444,15 +444,16 @@ def test_an_order_whose_lines_are_not_a_list_is_one_unaccounted_record():
 
 def test_one_product_with_an_active_and_a_revoked_licence_is_owned_once():
     items = [_lic("L1", orderId="O1", acquiredDate="2024-03-01T00:00:00Z"),
-             _lic("L1", status="Revoked", acquiredDate="2023-01-01T00:00:00Z")]
-    orders = [{"orderId": "O1", "orderState": "Purchased", "orderLineItems": [{"productId": "L1", "totalAmount": 10}]}]
+             _lic("L1", status="Revoked", orderId="O2", acquiredDate="2025-06-01T00:00:00Z")]
+    orders = [{"orderId": "O1", "orderState": "Purchased", "orderLineItems": [{"productId": "L1", "totalAmount": 10}]},
+              {"orderId": "O2", "orderState": "Purchased", "orderLineItems": [{"productId": "L1", "totalAmount": 0}]}]
     catalog = {"L1": prod("L1", "Delta Vale")}
     games = owned_games(items, orders, catalog)
     assert [(g.pids, g.evidence, g.acquisition, g.acquired) for g in games] == [
-        (("L1",), "paid", "bought", "2024-03-01T00:00:00+00:00")]  # the Revoked licence's older date is not used
+        (("L1",), "paid", "bought", "2024-03-01T00:00:00+00:00")]  # the Revoked licence's newer date and free order are not used
     entries, acc = product_entries(items, orders, catalog)
     assert [(e["key"], e["fields"]["acquired"]) for e in entries] == [("L1", "2024-03-01T00:00:00+00:00")]
-    assert acc["inputs"] == acc["accounted"] == 3
+    assert acc["inputs"] == acc["accounted"] == 4
 
 
 def test_a_refunded_order_line_leaves_an_active_licence_owning_the_product_with_an_unknown_order():
@@ -479,3 +480,13 @@ def test_a_non_dict_order_line_is_skipped_by_the_entries_and_unaccounted():
     assert acc["inputs"] == acc["accounted"] + 1 and acc["accounted"] == base["accounted"]
     with pytest.raises(AttributeError):  # `owned_games` does not skip it: the library step records MalformedData
         owned_games(items, orders, catalog)
+
+
+def test_a_product_with_only_a_revoked_licence_is_not_owned():
+    items = [_lic("V1", status="Revoked", orderId="O1")]
+    orders = [{"orderId": "O1", "orderState": "Purchased", "orderLineItems": [{"productId": "V1", "totalAmount": 10}]}]
+    catalog = {"V1": prod("V1", "Juliet Moor")}
+    assert [r["owned"] for r in summarize(items, orders, catalog)] == [False]
+    assert owned_games(items, orders, catalog) == []
+    entries, acc = product_entries(items, orders, catalog)
+    assert entries == [] and acc["inputs"] == acc["accounted"] == 2 and acc["dropped"] == {"not-owned": 2}
