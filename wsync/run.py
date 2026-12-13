@@ -251,6 +251,23 @@ def _days_env(env, name: str, default: timedelta) -> timedelta:
     return timedelta(days=value)
 
 
+def _lists_env(env) -> tuple[str, ...]:
+    """WSYNC_LISTS: the lists the wishlist mirror writes, comma-separated (``deku``, ``ta``).
+
+    Unset or blank means both; ``none`` switches the mirror off, so the feed is never read and
+    only the collection, library and push steps run. ``--only`` overrides it.
+    """
+    raw = (env.get("WSYNC_LISTS") or "").strip().lower()
+    if not raw:
+        return LISTS
+    if raw == "none":
+        return ()
+    names = {name.strip() for name in raw.split(",")}
+    if not names <= set(LISTS):
+        raise ConfigError(f"WSYNC_LISTS must be 'none' or a comma-separated subset of {', '.join(LISTS)}")
+    return tuple(name for name in LISTS if name in names)
+
+
 def config_from(argv: list[str], env) -> Config:
     p = argparse.ArgumentParser(
         prog="python -m wsync",
@@ -297,7 +314,7 @@ def config_from(argv: list[str], env) -> Config:
         vikunja_token=env.get("VIKUNJA_TOKEN", ""),
         apprise_url=env.get("APPRISE_URL", ""),
         dry_run=dry,
-        lists=() if a.only in (COLLECTION, LIBRARY, PUSH) else (a.only,) if a.only else LISTS,
+        lists=() if a.only in (COLLECTION, LIBRARY, PUSH) else (a.only,) if a.only else _lists_env(env),
         collection=a.only in (None, COLLECTION),
         collection_dry_run=collection_dry,
         collection_source=(env.get("COLLECTION_SOURCE") or "trueachievements").strip().lower(),

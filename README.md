@@ -64,6 +64,7 @@ read keeps the old snapshot and its read time. The Xbox and Steam wishlist calen
 | Variable | Purpose |
 |----------|---------|
 | `WSYNC_FEED` | Feed file (default `/feed/wishlist.json`) |
+| `WSYNC_LISTS` | Lists the wishlist mirror writes: `deku`, `ta` or both comma-separated (default both). `none` switches the mirror off: no feed is read and no wishlist is touched, while the collection, library and push steps still run. `--only` overrides it |
 | `WSYNC_STATE` | State file (default `/state/state.json`). Use a separate directory for each account. The Deku and TA session files (`deku-session`, `ta-session`, mode 600) live next to it. |
 | `WSYNC_OVERRIDES` | Manual match overrides, JSON (default `/config/overrides.json`) |
 | `WSYNC_FEED_MAX_AGE_HOURS` | Oldest feed accepted, by file mtime (default 6) |

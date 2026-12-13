@@ -1145,6 +1145,23 @@ def test_config_collection_switches():
     assert config_from(["--only", "ta"], env).collection is False
 
 
+def test_wsync_lists_picks_the_mirrored_lists():
+    env = {"DEKU_EMAIL": "e", "TA_GAMERTAG": "g"}
+    assert config_from([], env).lists == ("deku", "ta")  # unset: both
+    assert config_from([], {**env, "WSYNC_LISTS": " "}).lists == ("deku", "ta")  # blank: as unset
+    assert config_from([], {**env, "WSYNC_LISTS": "deku"}).lists == ("deku",)
+    assert config_from([], {**env, "WSYNC_LISTS": " ta , deku "}).lists == ("deku", "ta")
+    off = config_from([], {**env, "WSYNC_LISTS": "none"})
+    assert off.lists == () and off.collection and off.library and off.push  # the other steps still run
+    assert config_from([], {**env, "WSYNC_LISTS": "NONE"}).lists == ()
+    # --only is an explicit, one-off choice and wins over the environment
+    assert config_from(["--only", "ta"], {**env, "WSYNC_LISTS": "none"}).lists == ("ta",)
+    assert config_from(["--only", "collection"], {**env, "WSYNC_LISTS": "deku"}).lists == ()
+    for bad in ("steam", "deku,steam", "none,ta", ","):
+        with pytest.raises(ConfigError):
+            config_from([], {**env, "WSYNC_LISTS": bad})
+
+
 def test_only_collection_needs_both_logins_but_no_feed():
     cfg = Config(lists=(), collection=True, flaresolverr_url="http://fs", report=False)
     assert cfg.missing() == ["DEKU_EMAIL", "DEKU_PASSWORD", "DEKU_WISHLIST_ID", "TA_GAMERTAG", "TA_PASSWORD"]
